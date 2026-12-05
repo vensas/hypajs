@@ -1,6 +1,5 @@
-//! End-to-end tests for `hypajs build`: each `tests/build/<name>.js` is compiled to a native binary and run. Its
-//! stdout must equal `<name>.stdout` and its exit status `<name>.status` (0 without that file). The expected files
-//! were recorded with Node.
+//! End-to-end tests for `hypajs build`. The comparison of every program in `tests/js/` with Node is in
+//! `differential.rs`; these tests check what Node can't be the oracle for, such as hypajs's own stderr.
 //!
 //! These tests need clang from the LLVM version `hypajs build` pins (see the README).
 
@@ -9,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const PROGRAMS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/build");
+const PROGRAMS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/js");
 
 fn hypajs(args: &[&OsStr]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hypajs"))
@@ -51,48 +50,12 @@ fn build_and_run(test: &str, source: &Path) -> Output {
     Command::new(&binary).output().expect("built binary runs")
 }
 
-fn programs() -> Vec<PathBuf> {
-    let mut programs: Vec<PathBuf> = fs::read_dir(PROGRAMS)
-        .expect("program directory is readable")
-        .map(|entry| entry.expect("directory entry is readable").path())
-        .filter(|path| path.extension() == Some(OsStr::new("js")))
-        .collect();
-    programs.sort();
-    programs
-}
-
 #[test]
 fn console_log_of_one_plus_two_prints_three() {
     let output = build_and_run("one-plus-two", &Path::new(PROGRAMS).join("one-plus-two.js"));
 
     assert_eq!(String::from_utf8_lossy(&output.stdout), "3\n");
     assert_eq!(output.status.code(), Some(0));
-}
-
-#[test]
-fn every_program_prints_what_node_prints() {
-    let programs = programs();
-    assert!(!programs.is_empty(), "no programs in {PROGRAMS}");
-
-    let mut mismatches = Vec::new();
-    for program in &programs {
-        let output = build_and_run("every", program);
-        let expected_stdout =
-            fs::read_to_string(program.with_extension("stdout")).expect("expected stdout exists");
-        let expected_status = fs::read_to_string(program.with_extension("status"))
-            .map_or(0, |status| {
-                status.trim().parse().expect("status is a number")
-            });
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if stdout != expected_stdout || output.status.code() != Some(expected_status) {
-            mismatches.push(format!(
-                "{}:\n--- expected (status {expected_status})\n{expected_stdout}--- actual (status {:?})\n{stdout}",
-                program.display(),
-                output.status.code()
-            ));
-        }
-    }
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 #[test]
