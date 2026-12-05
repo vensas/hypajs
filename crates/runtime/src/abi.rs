@@ -103,7 +103,7 @@ pub unsafe extern "C" fn hypajs_console_log(values: *const Value, count: usize) 
         unsafe { std::slice::from_raw_parts(values, count) }
     };
     // Exceptions do not exist yet, so a failed write cannot be thrown; the program keeps running.
-    let _ =io::stdout()
+    let _ = io::stdout()
         .lock()
         .write_all(print::console_log_line(values).as_bytes());
 }
