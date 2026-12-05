@@ -97,6 +97,10 @@ dependencies = [
 [[package]]
 name = "hypajs-codegen"
 version = "0.1.0"
+dependencies = [
+ "hypajs-hir",
+ "hypajs-runtime",
+]
 
 [[package]]
 name = "hypajs-hir"
