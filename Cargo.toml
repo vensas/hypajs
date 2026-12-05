@@ -14,3 +14,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
+
+[workspace.dependencies]
+oxc_allocator = "0.161.0"
+oxc_ast = "0.161.0"
+oxc_ast_visit = "0.161.0"
+oxc_parser = "0.161.0"
+oxc_span = "0.161.0"
