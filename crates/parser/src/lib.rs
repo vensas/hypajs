@@ -2,6 +2,7 @@ mod position;
 mod unsupported;
 
 use oxc_allocator::Allocator;
+use oxc_ast::ast::Program;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 
@@ -14,12 +15,36 @@ pub struct Diagnostic {
     pub position: Option<Position>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceError {
+    pub offset: u32,
+    pub message: String,
+}
+
 struct Finding {
     offset: Option<u32>,
     message: String,
 }
 
+impl From<SourceError> for Finding {
+    fn from(error: SourceError) -> Self {
+        Self {
+            offset: Some(error.offset),
+            message: error.message,
+        }
+    }
+}
+
 pub fn check(source: &str) -> Vec<Diagnostic> {
+    parse(source, |_| Ok(())).err().unwrap_or_default()
+}
+
+/// Parses `source` and rejects syntax errors and unsupported constructs. Only a program without them reaches
+/// `lower`, whose errors are reported in the same form.
+pub fn parse<T>(
+    source: &str,
+    lower: impl FnOnce(&Program<'_>) -> Result<T, Vec<SourceError>>,
+) -> Result<T, Vec<Diagnostic>> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::unambiguous()).parse();
 
@@ -42,9 +67,15 @@ pub fn check(source: &str) -> Vec<Diagnostic> {
         };
     }
     if findings.is_empty() {
-        return Vec::new();
+        match lower(&parsed.program) {
+            Ok(lowered) => return Ok(lowered),
+            Err(errors) => findings = errors.into_iter().map(Finding::from).collect(),
+        }
     }
+    Err(to_diagnostics(source, findings))
+}
 
+fn to_diagnostics(source: &str, mut findings: Vec<Finding>) -> Vec<Diagnostic> {
     findings.sort_by_key(|finding| finding.offset);
     let lines = LineIndex::new(source);
     findings
@@ -79,6 +110,52 @@ mod tests {
             position.column,
             diagnostics[0].message.clone(),
         )
+    }
+
+    #[test]
+    fn parse_passes_a_valid_program_to_the_lowering() {
+        let statements = parse("let a = 1;\na;\n", |program| Ok(program.body.len()));
+
+        assert_eq!(statements, Ok(2));
+    }
+
+    #[test]
+    fn parse_does_not_lower_a_program_with_errors() {
+        let mut lowered = false;
+        let result = parse("eval('1');", |_| {
+            lowered = true;
+            Ok(())
+        });
+
+        let diagnostics = result.expect_err("eval is rejected");
+        assert!(!lowered);
+        assert!(diagnostics[0].message.contains("`eval`"));
+    }
+
+    #[test]
+    fn parse_reports_lowering_errors_sorted_with_positions() {
+        let result = parse("a;\n  b;\n", |_| -> Result<(), _> {
+            Err(vec![
+                SourceError {
+                    offset: 5,
+                    message: "second".to_owned(),
+                },
+                SourceError {
+                    offset: 0,
+                    message: "first".to_owned(),
+                },
+            ])
+        });
+
+        let diagnostics = result.expect_err("lowering failed");
+        let summary: Vec<(usize, usize, &str)> = diagnostics
+            .iter()
+            .map(|diagnostic| {
+                let position = diagnostic.position.expect("diagnostic has a position");
+                (position.line, position.column, diagnostic.message.as_str())
+            })
+            .collect();
+        assert_eq!(summary, [(1, 1, "first"), (2, 3, "second")]);
     }
 
     #[test]

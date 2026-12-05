@@ -1,0 +1,13 @@
+slots
+  $0 var hoisted
+  $1 var declaredOnly
+  $2 let counter
+  $3 let step
+  $4 const limit
+body
+  expr (console.log (load $0:hoisted))
+  expr (store $0:hoisted 1)
+  init $2:counter 0
+  init $3:step undefined
+  init $4:limit 10
+  expr (console.log (load $0:hoisted) (load $1:declaredOnly) (load $2:counter) (load $3:step) (load $4:limit))

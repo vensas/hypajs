@@ -1,0 +1,11 @@
+slots
+  $0 let early
+  $1 let late
+  $2 const self
+body
+  expr (console.log (load-tdz $0:early))
+  expr (store-tdz $1:late 1)
+  init $0:early 1
+  init $1:late undefined
+  init $2:self (add (load-tdz $2:self) 1)
+  expr (console.log (load $0:early) (load $1:late) (load $2:self))

@@ -90,6 +90,7 @@ dependencies = [
 name = "hypajs"
 version = "0.1.0"
 dependencies = [
+ "hypajs-hir",
  "hypajs-parser",
 ]
 
@@ -100,6 +101,11 @@ version = "0.1.0"
 [[package]]
 name = "hypajs-hir"
 version = "0.1.0"
+dependencies = [
+ "hypajs-parser",
+ "oxc_ast",
+ "oxc_span",
+]
 
 [[package]]
 name = "hypajs-mir"

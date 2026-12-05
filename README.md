@@ -3,7 +3,8 @@
 An ahead-of-time compiler that turns JavaScript and TypeScript into native binaries, built for low memory use and
 high execution speed.
 
-Status: `hypajs check` parses a JavaScript file and reports errors; the compiler does not compile anything yet. See
+Status: `hypajs check` parses a JavaScript file and reports errors, and `hypajs dump-hir` lowers a small subset of
+JavaScript to the high-level intermediate representation (HIR). The compiler does not produce binaries yet. See
 [docs/design.md](docs/design.md).
 
 ## Build and test
@@ -44,6 +45,38 @@ app.js:2:11: error: `eval` is not supported: all code must be known at build tim
 Line and column start at 1; a column counts characters. Syntax errors are reported first. A file without syntax
 errors is checked for direct `eval(...)` calls, `new Function(...)` and `with` statements, which hypajs does not
 compile. They are rejected by name, also where the program declares its own `eval` or `Function`.
+
+## Show the HIR of a file
+
+```sh
+cargo run -p hypajs -- dump-hir app.js
+```
+
+`dump-hir` prints the HIR of one JavaScript file on stdout and exits 0. Errors are printed like those of `check`, and
+the command exits 1. For this file:
+
+```js
+let a = 1;
+console.log(a + 2);
+```
+
+it prints:
+
+```
+slots
+  $0 let a
+body
+  init $0:a 1
+  expr (console.log (add (load $0:a) 2))
+```
+
+Every variable is a numbered slot. `init` ends the temporal dead zone of a `let` or `const`. `load-tdz` and
+`store-tdz` mark a read or write before that point, which throws a ReferenceError when it runs.
+
+The HIR covers number, boolean, `null` and `undefined` literals, `var`, `let` and `const` at the top level of a file,
+`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `++`, `--`, the unary operators `-`, `+`, `!`, `typeof` and `void`, the operators
+`+ - * / %`, `== != === !== < <= > >=`, the comma operator, and calls to `console.log`. Assigning to a `const`,
+declaring a `let` or `const` name twice and declaring `undefined`, `NaN` or `Infinity` are errors. Every other construct is an error that names it.
 
 ## Layout
 

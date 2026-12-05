@@ -11,3 +11,7 @@
   comparison operators for undefined, null, booleans and numbers, exported with a C ABI as `hypajs_*`.
 - Add `hypajs check <file>`, which parses a JavaScript file with oxc and reports syntax errors, direct `eval` calls,
   `new Function` and `with` statements as `<file>:<line>:<column>: error: <message>`.
+- Add the HIR: literals, `var`/`let`/`const`, assignment, unary, arithmetic and comparison operators and
+  `console.log` calls lower to a desugared form with variables resolved to slots and temporal-dead-zone checks.
+  Assigning to a `const`, redeclaring a `let` or `const` and unsupported constructs are compile errors.
+- Add `hypajs dump-hir <file>`, which prints the HIR of a file.

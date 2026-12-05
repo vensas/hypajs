@@ -1,0 +1,5 @@
+slots
+body
+  expr (console.log 0 42 3.25 1000000000000000000000 31 0.5)
+  expr (console.log true false null undefined)
+  expr (console.log NaN Infinity (neg Infinity))
