@@ -9,3 +9,5 @@
 - Add the compiler design document (`docs/design.md`).
 - Add the NaN-boxed `Value` to the runtime, with ToNumber, ToBoolean, `typeof`, the arithmetic operators and the
   comparison operators for undefined, null, booleans and numbers, exported with a C ABI as `hypajs_*`.
+- Add `hypajs check <file>`, which parses a JavaScript file with oxc and reports syntax errors, direct `eval` calls,
+  `new Function` and `with` statements as `<file>:<line>:<column>: error: <message>`.
