@@ -1,0 +1,12 @@
+let a = 7, b = 2;
+console.log(a + b, a - b, a * b, a / b, a % b);
+console.log(a == b, a != b, a === b, a !== b);
+console.log(a < b, a <= b, a > b, a >= b);
+console.log(-a, +true, +false, +null, +undefined, +a, !a, !0, void a);
+console.log(1 + 2 * 3, (1 + 2) * 3, (a, b), -(-a));
+console.log(7 % -2, -7 % 2, 5.5 % 2, 5 % 0, 2 * -0.5);
+console.log(null + 1, undefined + 1, true + true, false - 1, null * 5);
+console.log(null == undefined, null === undefined, null == 0, undefined == 0);
+console.log(true == 1, true === 1, false == 0, 1 == 1.0, NaN == NaN, NaN != NaN);
+console.log(null < 1, undefined < 1, true > false, NaN <= NaN, 2 >= 2);
+console.log(!null, !undefined, !NaN, !-0, !0.5, !!true);

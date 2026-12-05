@@ -1,0 +1,11 @@
+9 5 14 3.5 1
+false true false true
+false false true true
+-7 1 0 0 NaN 7 false true undefined
+7 9 2 7
+1 -1 1.5 NaN -1
+1 NaN 2 -1 0
+true false false false
+true false true true false true
+true false true false true
+true true true true false true
