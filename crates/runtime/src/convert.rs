@@ -1,6 +1,18 @@
+use crate::parse::string_to_number;
+use crate::print::number_to_string;
+use crate::string::{JsString, StaticString};
 use crate::value::{Kind, Value};
 
-/// The result of `typeof`. The runtime has no string values yet, so the operator returns this instead.
+static UNDEFINED: StaticString<9> = StaticString::new(b"undefined");
+static NULL: StaticString<4> = StaticString::new(b"null");
+static TRUE: StaticString<4> = StaticString::new(b"true");
+static FALSE: StaticString<5> = StaticString::new(b"false");
+static OBJECT: StaticString<6> = StaticString::new(b"object");
+static BOOLEAN: StaticString<7> = StaticString::new(b"boolean");
+static NUMBER: StaticString<6> = StaticString::new(b"number");
+static STRING: StaticString<6> = StaticString::new(b"string");
+
+/// The result of `typeof`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TypeOf {
@@ -8,6 +20,7 @@ pub enum TypeOf {
     Object = 1,
     Boolean = 2,
     Number = 3,
+    String = 4,
 }
 
 impl TypeOf {
@@ -17,13 +30,25 @@ impl TypeOf {
             TypeOf::Object => "object",
             TypeOf::Boolean => "boolean",
             TypeOf::Number => "number",
+            TypeOf::String => "string",
+        }
+    }
+
+    pub fn as_js_string(self) -> JsString {
+        match self {
+            TypeOf::Undefined => UNDEFINED.get(),
+            TypeOf::Object => OBJECT.get(),
+            TypeOf::Boolean => BOOLEAN.get(),
+            TypeOf::Number => NUMBER.get(),
+            TypeOf::String => STRING.get(),
         }
     }
 }
 
-/// ECMAScript ToNumber. Heap kinds do not exist yet, so a heap pointer converts to NaN.
+/// ECMAScript ToNumber. Heap kinds other than strings do not exist yet, so a heap pointer converts to NaN.
 pub fn to_number(value: Value) -> f64 {
     match value.kind() {
+        Kind::String(string) => string_to_number(&string.to_string_lossy()),
         Kind::Undefined | Kind::HeapPointer(_) => f64::NAN,
         Kind::Null => 0.0,
         Kind::Boolean(value) => f64::from(u8::from(value)),
@@ -39,17 +64,34 @@ pub fn to_boolean(value: Value) -> bool {
         Kind::Boolean(value) => value,
         Kind::Int32(value) => value != 0,
         Kind::Double(value) => value != 0.0 && !value.is_nan(),
+        Kind::String(string) => !string.is_empty(),
         Kind::HeapPointer(_) => true,
     }
 }
 
-/// ECMAScript `typeof`. Heap kinds do not exist yet, so a heap pointer is an object.
+/// ECMAScript ToString. A heap pointer other than a string is an opaque object and converts as a plain object
+/// does.
+pub fn to_string(value: Value) -> JsString {
+    match value.kind() {
+        Kind::String(string) => string,
+        Kind::Undefined => UNDEFINED.get(),
+        Kind::Null => NULL.get(),
+        Kind::Boolean(true) => TRUE.get(),
+        Kind::Boolean(false) => FALSE.get(),
+        Kind::Int32(number) => JsString::new(&number.to_string()),
+        Kind::Double(number) => JsString::new(&number_to_string(number)),
+        Kind::HeapPointer(_) => JsString::new("[object Object]"),
+    }
+}
+
+/// ECMAScript `typeof`. Heap kinds other than strings do not exist yet, so a heap pointer is an object.
 pub fn type_of(value: Value) -> TypeOf {
     match value.kind() {
         Kind::Undefined => TypeOf::Undefined,
         Kind::Null | Kind::HeapPointer(_) => TypeOf::Object,
         Kind::Boolean(_) => TypeOf::Boolean,
         Kind::Int32(_) | Kind::Double(_) => TypeOf::Number,
+        Kind::String(_) => TypeOf::String,
     }
 }
 
@@ -107,6 +149,57 @@ mod tests {
         assert_eq!(type_of(Value::from_f64(f64::INFINITY)).as_str(), "number");
     }
 
+    fn string(text: &str) -> Value {
+        Value::from_string(JsString::new(text))
+    }
+
+    #[track_caller]
+    fn assert_to_string(value: Value, expected: &str) {
+        assert_eq!(to_string(value).to_string_lossy(), expected);
+    }
+
+    #[test]
+    fn strings_convert_with_string_to_number_and_by_emptiness() {
+        assert_eq!(to_number(string(" 12 ")), 12.0);
+        assert_eq!(to_number(string("0x10")), 16.0);
+        assert_eq!(to_number(string("")), 0.0);
+        assert!(to_number(string("1px")).is_nan());
+        assert!(to_number(string("-0")).is_sign_negative());
+        assert!(to_boolean(string(" ")));
+        assert!(to_boolean(string("0")));
+        assert!(!to_boolean(string("")));
+        assert_eq!(type_of(string("")), TypeOf::String);
+    }
+
+    #[test]
+    fn to_string_matches_the_ecmascript_table() {
+        assert_to_string(Value::UNDEFINED, "undefined");
+        assert_to_string(Value::NULL, "null");
+        assert_to_string(Value::TRUE, "true");
+        assert_to_string(Value::FALSE, "false");
+        assert_to_string(Value::from_i32(-42), "-42");
+        assert_to_string(Value::from_f64(-0.0), "0");
+        assert_to_string(Value::from_f64(1.5e21), "1.5e+21");
+        assert_to_string(Value::from_f64(f64::NAN), "NaN");
+        assert_to_string(string("s\u{e9}"), "s\u{e9}");
+
+        let text = JsString::new("same");
+        assert_eq!(to_string(Value::from_string(text)), text);
+    }
+
+    #[test]
+    fn typeof_names_are_strings() {
+        for kind in [
+            TypeOf::Undefined,
+            TypeOf::Object,
+            TypeOf::Boolean,
+            TypeOf::Number,
+            TypeOf::String,
+        ] {
+            assert!(kind.as_js_string().eq_ascii(kind.as_str()));
+        }
+    }
+
     #[test]
     fn heap_pointer_converts_as_an_opaque_object() {
         let mut target = 0_u8;
@@ -115,5 +208,6 @@ mod tests {
         assert!(to_number(value).is_nan());
         assert!(to_boolean(value));
         assert_eq!(type_of(value), TypeOf::Object);
+        assert_to_string(value, "[object Object]");
     }
 }

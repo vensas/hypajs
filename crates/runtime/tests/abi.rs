@@ -1,8 +1,9 @@
 use hypajs_runtime::{
-    TypeOf, Value, hypajs_add, hypajs_console_log, hypajs_div, hypajs_greater_equal,
-    hypajs_greater_than, hypajs_less_equal, hypajs_less_than, hypajs_loose_equals, hypajs_mul,
-    hypajs_neg, hypajs_rem, hypajs_strict_equals, hypajs_sub, hypajs_to_boolean, hypajs_to_number,
-    hypajs_to_number_value, hypajs_typeof,
+    JsString, TypeOf, Value, hypajs_add, hypajs_console_log, hypajs_div, hypajs_get_property,
+    hypajs_greater_equal, hypajs_greater_than, hypajs_less_equal, hypajs_less_than,
+    hypajs_loose_equals, hypajs_mul, hypajs_neg, hypajs_rem, hypajs_strict_equals, hypajs_sub,
+    hypajs_to_boolean, hypajs_to_number, hypajs_to_number_value, hypajs_to_string, hypajs_typeof,
+    hypajs_typeof_value,
 };
 
 type Unary<Output> = extern "C" fn(Value) -> Output;
@@ -109,4 +110,39 @@ fn console_log_with_no_values_and_a_null_pointer_does_not_crash() {
         console_log(std::ptr::null(), 0);
         console_log(values.as_ptr(), values.len());
     }
+}
+
+fn string(text: &str) -> Value {
+    Value::from_string(JsString::new(text))
+}
+
+#[track_caller]
+fn assert_text(value: Value, expected: &str) {
+    let text = value.as_string().expect("the value is a string");
+    assert_eq!(text.to_string_lossy(), expected);
+}
+
+#[test]
+fn exported_string_operations_use_the_c_abi() {
+    let to_string: Unary<Value> = hypajs_to_string;
+    let type_of: Unary<Value> = hypajs_typeof_value;
+    let get_property: Binary<Value> = hypajs_get_property;
+
+    assert_text(to_string(Value::from_f64(-1.5)), "-1.5");
+    assert_text(type_of(string("")), "string");
+    assert_text(type_of(Value::NULL), "object");
+    assert_text(hypajs_add(string("a"), int(1)), "a1");
+    assert_eq!(get_property(string("abc"), string("length")), int(3));
+    assert_text(get_property(string("abc"), int(1)), "b");
+    assert_eq!(type_of(string("x")).to_bits() >> 48, 0xFFFE);
+    assert!(hypajs_strict_equals(string("ab"), string("ab")));
+    assert!(hypajs_less_than(string("a"), string("b")));
+    assert_eq!(hypajs_typeof(string("")), TypeOf::String);
+}
+
+#[test]
+fn console_log_prints_string_values() {
+    let values = [string("%s!"), string("\u{e9}")];
+
+    unsafe { hypajs_console_log(values.as_ptr(), values.len()) };
 }

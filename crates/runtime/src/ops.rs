@@ -1,4 +1,8 @@
-use crate::convert::to_number;
+use std::cmp::Ordering;
+
+use crate::convert::{to_number, to_string};
+use crate::error::JsError;
+use crate::string::JsString;
 use crate::value::{Kind, Value};
 
 fn int32_operands(left: Value, right: Value) -> Option<(i32, i32)> {
@@ -12,13 +16,18 @@ fn double_result(left: Value, right: Value, operation: fn(f64, f64) -> f64) -> V
     Value::from_f64(operation(to_number(left), to_number(right)))
 }
 
-pub fn add(left: Value, right: Value) -> Value {
-    int32_operands(left, right)
-        .and_then(|(left, right)| left.checked_add(right))
-        .map_or_else(
-            || double_result(left, right, |left, right| left + right),
-            Value::from_i32,
-        )
+/// A concatenation beyond the maximum string length throws a RangeError.
+pub fn add(left: Value, right: Value) -> Result<Value, JsError> {
+    if let Some(sum) = int32_operands(left, right).and_then(|(left, right)| left.checked_add(right))
+    {
+        return Ok(Value::from_i32(sum));
+    }
+    if matches!(left.kind(), Kind::String(_)) || matches!(right.kind(), Kind::String(_)) {
+        return to_string(left)
+            .concat(to_string(right))
+            .map(Value::from_string);
+    }
+    Ok(double_result(left, right, |left, right| left + right))
 }
 
 pub fn sub(left: Value, right: Value) -> Value {
@@ -81,6 +90,7 @@ pub fn strict_equals(left: Value, right: Value) -> bool {
         (Kind::Undefined, Kind::Undefined) | (Kind::Null, Kind::Null) => true,
         (Kind::Boolean(left), Kind::Boolean(right)) => left == right,
         (Kind::HeapPointer(left), Kind::HeapPointer(right)) => left == right,
+        (Kind::String(left), Kind::String(right)) => left.text_eq(right),
         (Kind::Int32(_) | Kind::Double(_), Kind::Int32(_) | Kind::Double(_)) => {
             to_number(left) == to_number(right)
         }
@@ -88,32 +98,94 @@ pub fn strict_equals(left: Value, right: Value) -> bool {
     }
 }
 
-/// Heap kinds do not exist yet: two heap pointers are equal when they are the same pointer, and a heap pointer
-/// never equals a value of another kind.
+/// Heap kinds other than strings do not exist yet: two heap pointers are equal when they are the same pointer, and
+/// a heap pointer never equals a value of another kind. Two strings compare their text; any other mix of strings,
+/// numbers and booleans compares the operands' ToNumber.
 pub fn loose_equals(left: Value, right: Value) -> bool {
     match (left.kind(), right.kind()) {
         (Kind::Undefined | Kind::Null, Kind::Undefined | Kind::Null) => true,
         (Kind::Undefined | Kind::Null, _) | (_, Kind::Undefined | Kind::Null) => false,
         (Kind::HeapPointer(left), Kind::HeapPointer(right)) => left == right,
         (Kind::HeapPointer(_), _) | (_, Kind::HeapPointer(_)) => false,
+        (Kind::String(left), Kind::String(right)) => left.text_eq(right),
         _ => to_number(left) == to_number(right),
     }
 }
 
+/// ECMAScript IsLessThan: code units for two strings, otherwise numbers. `None` stands for undefined (NaN).
+fn compare(left: Value, right: Value) -> Option<Ordering> {
+    match (left.kind(), right.kind()) {
+        (Kind::String(left), Kind::String(right)) => Some(left.compare(right)),
+        _ => to_number(left).partial_cmp(&to_number(right)),
+    }
+}
+
 pub fn less_than(left: Value, right: Value) -> bool {
-    to_number(left) < to_number(right)
+    compare(left, right) == Some(Ordering::Less)
 }
 
 pub fn less_equal(left: Value, right: Value) -> bool {
-    to_number(left) <= to_number(right)
+    matches!(compare(left, right), Some(Ordering::Less | Ordering::Equal))
 }
 
 pub fn greater_than(left: Value, right: Value) -> bool {
-    to_number(left) > to_number(right)
+    compare(left, right) == Some(Ordering::Greater)
 }
 
 pub fn greater_equal(left: Value, right: Value) -> bool {
-    to_number(left) >= to_number(right)
+    matches!(
+        compare(left, right),
+        Some(Ordering::Greater | Ordering::Equal)
+    )
+}
+
+/// Reads `object[key]`. Strings have `length` and their code units at integer indices; every other property of a
+/// string, number or boolean reads as `undefined`, because the prototypes do not exist yet.
+pub fn get_property(object: Value, key: Value) -> Result<Value, JsError> {
+    match object.kind() {
+        Kind::Undefined | Kind::Null => Err(JsError::TypeError(format!(
+            "Cannot read properties of {} (reading '{}')",
+            to_string(object).to_string_lossy(),
+            to_string(key).to_string_lossy()
+        ))),
+        Kind::String(string) => Ok(string_property(string, key)),
+        _ => Ok(Value::UNDEFINED),
+    }
+}
+
+fn string_property(string: JsString, key: Value) -> Value {
+    let index = match key.kind() {
+        Kind::Int32(index) => usize::try_from(index).ok(),
+        Kind::Double(number) if number.fract() == 0.0 && number >= 0.0 => {
+            Some(number as usize).filter(|&index| (index as f64) == number)
+        }
+        Kind::String(key) if key.eq_ascii("length") => {
+            let length = i32::try_from(string.len()).expect("string lengths fit i32");
+            return Value::from_i32(length);
+        }
+        Kind::String(key) => array_index(key),
+        _ => None,
+    };
+    index
+        .and_then(|index| string.code_unit(index))
+        .map_or(Value::UNDEFINED, |unit| {
+            Value::from_string(JsString::from_utf16(&[unit]))
+        })
+}
+
+/// The index a canonical numeric key names: decimal digits without a leading zero, as `String(index)` prints.
+fn array_index(key: JsString) -> Option<usize> {
+    let mut digits = key.code_units();
+    let first = digits.next()?;
+    if first == u16::from(b'0') {
+        return (key.len() == 1).then_some(0);
+    }
+    let mut index: usize = 0;
+    for unit in std::iter::once(first).chain(digits) {
+        let digit = char::from_u32(u32::from(unit))?.to_digit(10)?;
+        index = index.checked_mul(10)?.checked_add(digit as usize)?;
+    }
+    Some(index)
 }
 
 #[cfg(test)]
@@ -134,6 +206,23 @@ mod tests {
 
     fn heap_value(target: &mut u8) -> Value {
         Value::from_heap_ptr(NonNull::from(target)).unwrap()
+    }
+
+    fn string(text: &str) -> Value {
+        Value::from_string(JsString::new(text))
+    }
+
+    /// `add` that cannot fail: only a concatenation beyond the maximum length throws.
+    fn add(left: Value, right: Value) -> Value {
+        super::add(left, right).expect("the operands are short")
+    }
+
+    #[track_caller]
+    fn assert_string(actual: Value, expected: &str) {
+        let Kind::String(text) = actual.kind() else {
+            panic!("expected the string {expected:?}, got {:?}", actual.kind());
+        };
+        assert_eq!(text.to_string_lossy(), expected);
     }
 
     #[track_caller]
@@ -407,5 +496,147 @@ mod tests {
         }
         assert!(!less_equal(first, first));
         assert_nan(add(first, int(1)));
+    }
+
+    #[test]
+    fn add_concatenates_when_either_operand_is_a_string() {
+        assert_string(add(string("a"), string("b")), "ab");
+        assert_string(add(string("n"), int(1)), "n1");
+        assert_string(add(int(1), string("")), "1");
+        assert_string(add(double(-0.0), string("")), "0");
+        assert_string(add(double(1.5), string("x")), "1.5x");
+        assert_string(add(Value::NULL, string("!")), "null!");
+        assert_string(add(string(""), Value::UNDEFINED), "undefined");
+        assert_string(add(Value::TRUE, string("")), "true");
+        assert_string(
+            add(string("\u{e9}"), string("\u{1F600}")),
+            "\u{e9}\u{1F600}",
+        );
+        assert_double(add(int(1), Value::FALSE), 1.0);
+    }
+
+    #[test]
+    fn strings_compare_by_text_for_equality() {
+        for equals in [strict_equals, loose_equals] {
+            assert!(equals(string("ab"), string("ab")));
+            assert!(!equals(string("ab"), string("abc")));
+            assert!(equals(string(""), string("")));
+            assert!(equals(string("\u{1F600}"), string("\u{1F600}")));
+        }
+        assert!(!loose_equals(string("1.0"), string("1")));
+    }
+
+    #[test]
+    fn strict_equality_never_converts_strings() {
+        assert!(!strict_equals(string("1"), int(1)));
+        assert!(!strict_equals(int(1), string("1")));
+        assert!(!strict_equals(string("true"), Value::TRUE));
+        assert!(!strict_equals(string("null"), Value::NULL));
+    }
+
+    #[test]
+    fn loose_equality_converts_a_string_compared_with_a_number_or_boolean() {
+        assert!(loose_equals(string("1"), int(1)));
+        assert!(loose_equals(int(16), string(" 0x10 ")));
+        assert!(loose_equals(string(""), int(0)));
+        assert!(loose_equals(string("\n"), double(-0.0)));
+        assert!(loose_equals(string("1e3"), double(1000.0)));
+        assert!(!loose_equals(string("1px"), int(1)));
+        assert!(!loose_equals(string("NaN"), double(NAN)));
+        assert!(loose_equals(string("1"), Value::TRUE));
+        assert!(loose_equals(Value::FALSE, string("0")));
+        assert!(!loose_equals(string("true"), Value::TRUE));
+        assert!(!loose_equals(string(""), Value::NULL));
+        assert!(!loose_equals(Value::UNDEFINED, string("undefined")));
+    }
+
+    #[test]
+    fn relational_operators_compare_two_strings_by_code_units() {
+        assert!(less_than(string("a"), string("b")));
+        assert!(less_than(string("10"), string("9")));
+        assert!(less_than(string("Z"), string("a")));
+        assert!(less_than(string(""), string("a")));
+        assert!(!less_than(string("a"), string("a")));
+        assert!(less_equal(string("a"), string("a")));
+        assert!(greater_than(string("ab"), string("a")));
+        assert!(greater_equal(string("b"), string("a")));
+        assert!(greater_than(string("\u{FF61}"), string("\u{1F600}")));
+    }
+
+    #[test]
+    fn relational_operators_convert_a_string_compared_with_a_number() {
+        assert!(!less_than(string("10"), int(9)));
+        assert!(greater_than(string("10"), int(9)));
+        assert!(less_equal(Value::NULL, string("")));
+        assert!(!less_than(string("x"), int(1)));
+        assert!(!greater_equal(string("x"), int(1)));
+    }
+
+    #[test]
+    fn arithmetic_other_than_add_converts_strings_to_numbers() {
+        assert_double(sub(string("5"), int(2)), 3.0);
+        assert_double(mul(string(" 2 "), string("0x3")), 6.0);
+        assert_double(div(string("1"), string("")), INFINITY);
+        assert_nan(rem(string("a"), int(2)));
+        assert_double(neg(string("7")), -7.0);
+        assert_double(neg(string("")), -0.0);
+    }
+
+    #[test]
+    fn strings_have_a_length_and_code_units_at_indices() {
+        let text = string("a\u{1F600}");
+        let get = |key: Value| get_property(text, key).unwrap();
+
+        assert_int(get(string("length")), 3);
+        assert_string(get(int(0)), "a");
+        assert_eq!(
+            get(int(1)).as_string().unwrap().units(),
+            crate::string::Units::Utf16(&[0xD83D])
+        );
+        assert_string(get(double(2.0)), "\u{FFFD}");
+        assert_string(get(double(-0.0)), "a");
+        assert_string(get(string("0")), "a");
+        assert_string(get(string("2")), "\u{FFFD}");
+        for key in [
+            int(3),
+            int(-1),
+            double(0.5),
+            double(NAN),
+            double(INFINITY),
+            string("00"),
+            string("01"),
+            string("-0"),
+            string("1.0"),
+            string(" 1"),
+            string(""),
+            string("99999999999999999999999"),
+            string("charAt"),
+            Value::TRUE,
+            Value::NULL,
+        ] {
+            assert_eq!(get(key), Value::UNDEFINED, "{:?}", key.kind());
+        }
+    }
+
+    #[test]
+    fn properties_of_numbers_and_booleans_read_as_undefined() {
+        assert_eq!(get_property(int(1), string("length")), Ok(Value::UNDEFINED));
+        assert_eq!(get_property(Value::TRUE, int(0)), Ok(Value::UNDEFINED));
+    }
+
+    #[test]
+    fn reading_a_property_of_undefined_or_null_is_a_type_error() {
+        assert_eq!(
+            get_property(Value::UNDEFINED, string("length")),
+            Err(JsError::TypeError(
+                "Cannot read properties of undefined (reading 'length')".to_owned()
+            ))
+        );
+        assert_eq!(
+            get_property(Value::NULL, int(0)),
+            Err(JsError::TypeError(
+                "Cannot read properties of null (reading '0')".to_owned()
+            ))
+        );
     }
 }
