@@ -1,7 +1,8 @@
 use hypajs_runtime::{
-    TypeOf, Value, hypajs_add, hypajs_div, hypajs_greater_equal, hypajs_greater_than,
-    hypajs_less_equal, hypajs_less_than, hypajs_loose_equals, hypajs_mul, hypajs_neg, hypajs_rem,
-    hypajs_strict_equals, hypajs_sub, hypajs_to_boolean, hypajs_to_number, hypajs_typeof,
+    TypeOf, Value, hypajs_add, hypajs_console_log, hypajs_div, hypajs_greater_equal,
+    hypajs_greater_than, hypajs_less_equal, hypajs_less_than, hypajs_loose_equals, hypajs_mul,
+    hypajs_neg, hypajs_rem, hypajs_strict_equals, hypajs_sub, hypajs_to_boolean, hypajs_to_number,
+    hypajs_to_number_value, hypajs_typeof,
 };
 
 type Unary<Output> = extern "C" fn(Value) -> Output;
@@ -83,4 +84,29 @@ fn exported_symbols_are_not_mangled() {
     assert_eq!(linked_add(two, three), int(5).to_bits());
     assert!(linked_less_than(two, three));
     assert_eq!(linked_to_number(three), 3.0);
+}
+
+#[test]
+fn unary_plus_keeps_int32_and_converts_other_kinds() {
+    let to_number_value: Unary<Value> = hypajs_to_number_value;
+
+    assert_eq!(to_number_value(int(7)), int(7));
+    assert_eq!(to_number_value(Value::TRUE), Value::from_f64(1.0));
+    assert_eq!(to_number_value(Value::NULL), Value::from_f64(0.0));
+    assert_eq!(to_number_value(Value::UNDEFINED), Value::from_f64(f64::NAN));
+    assert_eq!(
+        to_number_value(Value::from_f64(-0.0)),
+        Value::from_f64(-0.0)
+    );
+}
+
+#[test]
+fn console_log_accepts_no_values_and_a_null_pointer() {
+    let console_log: unsafe extern "C" fn(*const Value, usize) = hypajs_console_log;
+    let values = [int(1), Value::NULL];
+
+    unsafe {
+        console_log(std::ptr::null(), 0);
+        console_log(values.as_ptr(), values.len());
+    }
 }
