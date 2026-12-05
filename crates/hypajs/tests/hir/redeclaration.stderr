@@ -1,0 +1,2 @@
+redeclaration.js:2:5: error: `a` has already been declared
+redeclaration.js:4:5: error: `b` has already been declared

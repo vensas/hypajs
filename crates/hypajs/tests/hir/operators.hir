@@ -1,0 +1,11 @@
+slots
+  $0 let a
+  $1 let b
+body
+  init $0:a 7
+  init $1:b 2
+  expr (console.log (add (load $0:a) (load $1:b)) (sub (load $0:a) (load $1:b)) (mul (load $0:a) (load $1:b)) (div (load $0:a) (load $1:b)) (rem (load $0:a) (load $1:b)))
+  expr (console.log (loose-eq (load $0:a) (load $1:b)) (not (loose-eq (load $0:a) (load $1:b))) (strict-eq (load $0:a) (load $1:b)) (not (strict-eq (load $0:a) (load $1:b))))
+  expr (console.log (lt (load $0:a) (load $1:b)) (le (load $0:a) (load $1:b)) (gt (load $0:a) (load $1:b)) (ge (load $0:a) (load $1:b)))
+  expr (console.log (neg (load $0:a)) (to-number true) (not (load $0:a)) (typeof (load $0:a)) (void (load $0:a)))
+  expr (console.log (add 1 (mul 2 3)) (mul (add 1 2) 3) (load $0:a) (load $1:b))

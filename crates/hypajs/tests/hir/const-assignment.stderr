@@ -1,0 +1,3 @@
+const-assignment.js:2:1: error: cannot assign to `limit` because it is a constant
+const-assignment.js:3:1: error: cannot assign to `limit` because it is a constant
+const-assignment.js:4:3: error: cannot assign to `limit` because it is a constant

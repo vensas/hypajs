@@ -1,0 +1,17 @@
+slots
+  $0 var x
+  $1 let y
+  $2 temp
+  $3 temp
+body
+  expr (store $0:x 1)
+  init $1:y undefined
+  expr (store $1:y (store $0:x 2))
+  expr (store $0:x (add (load $0:x) 3))
+  expr (store $0:x (sub (load $0:x) 1))
+  expr (store $0:x (mul (load $0:x) 2))
+  expr (store $0:x (div (load $0:x) 4))
+  expr (store $0:x (rem (load $0:x) 3))
+  expr (store $0:x (add (to-number (load $0:x)) 1))
+  expr (store $0:x (sub (to-number (load $0:x)) 1))
+  expr (console.log (sequence (store $2 (to-number (load $0:x))) (store $0:x (add (load $2) 1)) (load $2)) (sequence (store $3 (to-number (load $1:y))) (store $1:y (sub (load $3) 1)) (load $3)))

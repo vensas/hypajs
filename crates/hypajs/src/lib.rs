@@ -4,13 +4,16 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use hypajs_parser::Diagnostic;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
 Usage: hypajs [OPTIONS] [COMMAND]
 
 Commands:
-  check <FILE>  Parse a JavaScript file and report errors
+  check <FILE>     Parse a JavaScript file and report errors
+  dump-hir <FILE>  Print the HIR of a JavaScript file
 
 Options:
   -h, --help     Print help
@@ -28,14 +31,20 @@ where
         stderr.write_all(USAGE.as_bytes())?;
         return Ok(ExitCode::from(EXIT_USAGE));
     };
-    if first == "check" {
-        return match (args.next(), args.next()) {
-            (Some(file), None) => check(Path::new(&file), stderr),
-            (Some(_), Some(extra)) => usage_error(&extra, stderr),
+    if let Some(command @ ("check" | "dump-hir")) = first.to_str() {
+        let file = match (args.next(), args.next()) {
+            (Some(file), None) => file,
+            (Some(_), Some(extra)) => return usage_error(&extra, stderr),
             (None, _) => {
-                write!(stderr, "error: 'check' requires a file\n\n{USAGE}")?;
-                Ok(ExitCode::from(EXIT_USAGE))
+                write!(stderr, "error: '{command}' requires a file\n\n{USAGE}")?;
+                return Ok(ExitCode::from(EXIT_USAGE));
             }
+        };
+        let file = Path::new(&file);
+        return if command == "check" {
+            check(file, stderr)
+        } else {
+            dump_hir(file, stdout, stderr)
         };
     }
     if let Some(extra) = args.next() {
@@ -50,16 +59,47 @@ where
 }
 
 fn check(file: &Path, stderr: &mut dyn Write) -> io::Result<ExitCode> {
-    let name = file.display();
-    let source = match fs::read_to_string(file) {
-        Ok(source) => source,
-        Err(error) => {
-            writeln!(stderr, "error: cannot read '{name}': {error}")?;
-            return Ok(ExitCode::FAILURE);
-        }
+    let Some(source) = read_source(file, stderr)? else {
+        return Ok(ExitCode::FAILURE);
     };
     let diagnostics = hypajs_parser::check(&source);
-    for diagnostic in &diagnostics {
+    report(file, &diagnostics, stderr)?;
+    Ok(if diagnostics.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn dump_hir(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> io::Result<ExitCode> {
+    let Some(source) = read_source(file, stderr)? else {
+        return Ok(ExitCode::FAILURE);
+    };
+    match hypajs_hir::lower(&source) {
+        Ok(program) => {
+            write!(stdout, "{program}")?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(diagnostics) => {
+            report(file, &diagnostics, stderr)?;
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn read_source(file: &Path, stderr: &mut dyn Write) -> io::Result<Option<String>> {
+    match fs::read_to_string(file) {
+        Ok(source) => Ok(Some(source)),
+        Err(error) => {
+            writeln!(stderr, "error: cannot read '{}': {error}", file.display())?;
+            Ok(None)
+        }
+    }
+}
+
+fn report(file: &Path, diagnostics: &[Diagnostic], stderr: &mut dyn Write) -> io::Result<()> {
+    let name = file.display();
+    for diagnostic in diagnostics {
         let message = &diagnostic.message;
         match diagnostic.position {
             Some(position) => writeln!(
@@ -70,11 +110,7 @@ fn check(file: &Path, stderr: &mut dyn Write) -> io::Result<ExitCode> {
             None => writeln!(stderr, "{name}: error: {message}")?,
         }
     }
-    Ok(if diagnostics.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    Ok(())
 }
 
 fn usage_error(argument: &OsStr, stderr: &mut dyn Write) -> io::Result<ExitCode> {
@@ -215,6 +251,96 @@ mod tests {
     fn file_that_is_not_utf8_is_reported_as_unreadable() {
         let file = fixture("not-utf8.js");
         let outcome = run_with(&["check", &file]);
+
+        assert_eq!(outcome.code, ExitCode::FAILURE);
+        assert_eq!(outcome.stdout, "");
+        assert!(
+            outcome
+                .stderr
+                .starts_with(&format!("error: cannot read '{file}': ")),
+            "{}",
+            outcome.stderr
+        );
+    }
+
+    #[test]
+    fn help_lists_the_dump_hir_command() {
+        let outcome = run_with(&["--help"]);
+
+        assert!(
+            outcome.stdout.contains("  dump-hir <FILE>  "),
+            "{}",
+            outcome.stdout
+        );
+    }
+
+    #[test]
+    fn dump_hir_prints_the_hir_of_a_valid_file() {
+        let outcome = run_with(&["dump-hir", &fixture("valid-hir.js")]);
+
+        assert_eq!(outcome.code, ExitCode::SUCCESS);
+        assert_eq!(
+            outcome.stdout,
+            "slots\n  $0 let a\nbody\n  init $0:a 1\n  expr (console.log (add (load $0:a) 2))\n"
+        );
+        assert_eq!(outcome.stderr, "");
+    }
+
+    #[test]
+    fn dump_hir_reports_lowering_errors_like_check() {
+        let file = fixture("const-assignment.js");
+        let outcome = run_with(&["dump-hir", &file]);
+
+        assert_eq!(outcome.code, ExitCode::FAILURE);
+        assert_eq!(outcome.stdout, "");
+        assert_eq!(
+            outcome.stderr,
+            format!("{file}:2:1: error: cannot assign to `limit` because it is a constant\n")
+        );
+    }
+
+    #[test]
+    fn dump_hir_reports_syntax_errors() {
+        let file = fixture("syntax-error.js");
+        let outcome = run_with(&["dump-hir", &file]);
+
+        assert_eq!(outcome.code, ExitCode::FAILURE);
+        assert_eq!(outcome.stdout, "");
+        assert_eq!(
+            outcome.stderr,
+            format!("{file}:2:11: error: Unexpected token\n")
+        );
+    }
+
+    #[test]
+    fn dump_hir_without_a_file_is_a_usage_error() {
+        let outcome = run_with(&["dump-hir"]);
+
+        assert_eq!(outcome.code, ExitCode::from(EXIT_USAGE));
+        assert_eq!(outcome.stdout, "");
+        assert_eq!(
+            outcome.stderr,
+            format!("error: 'dump-hir' requires a file\n\n{USAGE}")
+        );
+    }
+
+    #[test]
+    fn dump_hir_with_two_files_is_a_usage_error() {
+        let outcome = run_with(&["dump-hir", &fixture("valid-hir.js"), "second.js"]);
+
+        assert_eq!(outcome.code, ExitCode::from(EXIT_USAGE));
+        assert_eq!(outcome.stdout, "");
+        assert!(
+            outcome
+                .stderr
+                .starts_with("error: unexpected argument 'second.js'\n")
+        );
+    }
+
+    #[test]
+    fn dump_hir_of_an_unreadable_file_exits_one_and_names_the_file() {
+        let file = fixture("does-not-exist.js");
+        let outcome = run_with(&["dump-hir", &file]);
 
         assert_eq!(outcome.code, ExitCode::FAILURE);
         assert_eq!(outcome.stdout, "");

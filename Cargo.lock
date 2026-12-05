@@ -90,6 +90,7 @@ dependencies = [
 name = "hypajs"
 version = "0.1.0"
 dependencies = [
+ "hypajs-hir",
  "hypajs-parser",
 ]
 
