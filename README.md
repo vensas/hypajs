@@ -3,8 +3,8 @@
 An ahead-of-time compiler that turns JavaScript and TypeScript into native binaries, built for low memory use and
 high execution speed.
 
-Status: `hypajs build` compiles a small subset of JavaScript to a native executable: number, boolean, `null` and
-`undefined` values, variables, operators and `console.log`. `hypajs check` parses a JavaScript file and reports
+Status: `hypajs build` compiles a small subset of JavaScript to a native executable: number, boolean, string, `null`
+and `undefined` values, variables, operators and `console.log`. `hypajs check` parses a JavaScript file and reports
 errors, and `hypajs dump-hir` prints the high-level intermediate representation (HIR). See
 [docs/design.md](docs/design.md).
 
@@ -55,10 +55,13 @@ cargo run -p hypajs -- build app.js -o app
 `build` compiles one JavaScript file to a native executable. It prints nothing and exits 0 on success. Errors in the
 file are printed like those of `check`, and the command exits 1. The executable prints what Node prints for the
 same file. A `let` or `const` read or written before its declaration prints
-`Uncaught ReferenceError: Cannot access 'a' before initialization` on stderr and exits 1.
+`Uncaught ReferenceError: Cannot access 'a' before initialization` on stderr and exits 1. Reading a property of
+`undefined` or `null` and building a string longer than 536870888 code units end the same way with a TypeError or a
+RangeError.
 
-`build` supports everything in the HIR (see below) except `typeof`, which produces a string; strings are not supported
-yet.
+`build` supports everything in the HIR (see below). A string is stored with one byte per code unit when all its units
+fit Latin-1, and with two bytes per UTF-16 code unit otherwise. String memory is never freed yet. `console.log`
+follows Node's format specifiers (`%s %d %i %f %j %o %O %c %%`) in a first string argument.
 
 ## Check a file
 
@@ -104,10 +107,13 @@ body
 Every variable is a numbered slot. `init` ends the temporal dead zone of a `let` or `const`. `load-tdz` and
 `store-tdz` mark a read or write before that point, which throws a ReferenceError when it runs.
 
-The HIR covers number, boolean, `null` and `undefined` literals, `var`, `let` and `const` at the top level of a file,
-`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `++`, `--`, the unary operators `-`, `+`, `!`, `typeof` and `void`, the operators
-`+ - * / %`, `== != === !== < <= > >=`, the comma operator, and calls to `console.log`. Assigning to a `const`,
-declaring a `let` or `const` name twice and declaring `undefined`, `NaN` or `Infinity` are errors. Every other construct is an error that names it.
+The HIR covers number, boolean, string, `null` and `undefined` literals, template literals without a tag, `var`,
+`let` and `const` at the top level of a file, `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `++`, `--`, the unary operators `-`,
+`+`, `!`, `typeof` and `void`, the operators `+ - * / %`, `== != === !== < <= > >=`, the comma operator, reading
+`.length` and `[key]`, and calls to `console.log`. A string's `length` and indices count UTF-16 code units; every
+other property of a string, number or boolean reads as `undefined`, and other property names after `.` are errors.
+Assigning to a `const`, declaring a `let` or `const` name twice and declaring `undefined`, `NaN` or `Infinity` are
+errors. Every other construct is an error that names it.
 
 ## Layout
 
