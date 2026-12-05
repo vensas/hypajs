@@ -20,3 +20,7 @@
   build error until strings exist.
 - Add `console.log` to the runtime for undefined, null, booleans and numbers, with Node's number formatting.
 - CI installs LLVM 22 on Linux and macOS.
+- Add the differential test suite: `cargo test` runs every program in `tests/js/` with Node and as a hypajs binary
+  and fails with a line diff when stdout or the exit code differ, or with the compiler's error when the build fails.
+  The end-to-end programs moved there from `crates/hypajs/tests/build/`, without their recorded output.
+- Pin Node 26.14.0 in `.node-version`; CI installs it on Linux and macOS.
