@@ -93,3 +93,24 @@ fn check_without_a_file_exits_with_usage_error() {
     let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
     assert!(stderr.contains("'check' requires a file"), "{stderr}");
 }
+
+#[test]
+fn deeply_nested_source_is_checked_without_a_crash() {
+    const DEPTH: usize = 10_000;
+    let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("deeply-nested.js");
+    let source = format!("{}1{};\n", "(".repeat(DEPTH), ")".repeat(DEPTH));
+    std::fs::write(&file, source).expect("test file is written");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_hypajs"))
+        .arg("check")
+        .arg(&file)
+        .output()
+        .expect("hypajs binary runs");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
