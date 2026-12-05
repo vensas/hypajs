@@ -101,7 +101,7 @@ fn unary_plus_keeps_int32_and_converts_other_kinds() {
 }
 
 #[test]
-fn console_log_accepts_no_values_and_a_null_pointer() {
+fn console_log_with_no_values_and_a_null_pointer_does_not_crash() {
     let console_log: unsafe extern "C" fn(*const Value, usize) = hypajs_console_log;
     let values = [int(1), Value::NULL];
 

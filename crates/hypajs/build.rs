@@ -10,6 +10,13 @@ fn main() {
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
     let runtime = manifest_dir.join("../runtime");
     println!("cargo::rerun-if-changed={}", runtime.display());
+    for file in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
+        println!(
+            "cargo::rerun-if-changed={}",
+            manifest_dir.join("../..").join(file).display()
+        );
+    }
+    println!("cargo::rerun-if-env-changed=RUSTFLAGS");
 
     let target = env::var("TARGET").expect("Cargo sets TARGET");
     let target_dir =
