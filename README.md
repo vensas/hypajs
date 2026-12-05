@@ -3,13 +3,22 @@
 An ahead-of-time compiler that turns JavaScript and TypeScript into native binaries, built for low memory use and
 high execution speed.
 
-Status: `hypajs check` parses a JavaScript file and reports errors, and `hypajs dump-hir` lowers a small subset of
-JavaScript to the high-level intermediate representation (HIR). The compiler does not produce binaries yet. See
+Status: `hypajs build` compiles a small subset of JavaScript to a native executable: number, boolean, `null` and
+`undefined` values, variables, operators and `console.log`. `hypajs check` parses a JavaScript file and reports
+errors, and `hypajs dump-hir` prints the high-level intermediate representation (HIR). See
 [docs/design.md](docs/design.md).
 
 ## Build and test
 
 You need [rustup](https://rustup.rs). It installs the Rust version pinned in `rust-toolchain.toml`.
+
+`hypajs build` and the tests need `clang` from LLVM 22:
+
+- Debian and Ubuntu: `clang-22` from [apt.llvm.org](https://apt.llvm.org).
+- macOS: `brew install llvm@22`.
+
+hypajs uses the `clang` that `HYPAJS_CLANG` names. Without it, it tries `clang-22` on `PATH`, then Homebrew's
+`llvm@22`, then `clang` on `PATH`, and accepts only a `clang` from LLVM 22.
 
 ```sh
 cargo build --workspace
@@ -28,6 +37,21 @@ Run the compiler from the workspace:
 ```sh
 cargo run -p hypajs -- --version
 ```
+
+## Build a program
+
+```sh
+cargo run -p hypajs -- build app.js -o app
+./app
+```
+
+`build` compiles one JavaScript file to a native executable. It prints nothing and exits 0 on success. Errors in the
+file are printed like those of `check`, and the command exits 1. The executable prints what Node prints for the
+same file. A `let` or `const` read or written before its declaration prints
+`Uncaught ReferenceError: Cannot access 'a' before initialization` on stderr and exits 1.
+
+`build` supports everything in the HIR (see below) except `typeof`, which produces a string; strings are not supported
+yet.
 
 ## Check a file
 
