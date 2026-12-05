@@ -75,8 +75,8 @@ Every variable is a numbered slot. `init` ends the temporal dead zone of a `let`
 
 The HIR covers number, boolean, `null` and `undefined` literals, `var`, `let` and `const` at the top level of a file,
 `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `++`, `--`, the unary operators `-`, `+`, `!`, `typeof` and `void`, the operators
-`+ - * / %`, `== != === !== < <= > >=`, the comma operator, and calls to `console.log`. Assigning to a `const` and
-declaring a `let` or `const` name twice are errors. Every other construct is an error that names it.
+`+ - * / %`, `== != === !== < <= > >=`, the comma operator, and calls to `console.log`. Assigning to a `const`,
+declaring a `let` or `const` name twice and declaring `undefined`, `NaN` or `Infinity` are errors. Every other construct is an error that names it.
 
 ## Layout
 

@@ -11,6 +11,9 @@ use oxc_span::GetSpan;
 
 use crate::hir::{self, BinaryOp, Expr, Slot, SlotId, SlotKind, Stmt, UnaryOp};
 
+// Non-writable properties of the global object: a script cannot rebind them.
+const GLOBAL_CONSTANTS: [&str; 3] = ["undefined", "NaN", "Infinity"];
+
 pub(crate) fn lower_program(program: &Program<'_>) -> Result<hir::Program, Vec<SourceError>> {
     let mut lowerer = Lowerer::default();
     lowerer.declare(&program.body);
@@ -51,6 +54,9 @@ impl Lowerer {
     }
 
     fn declare_name(&mut self, name: &str, kind: SlotKind, offset: u32) {
+        if GLOBAL_CONSTANTS.contains(&name) {
+            self.unsupported(offset, &format!("declaring the global constant `{name}`"));
+        }
         match self.names.get(name) {
             Some(&existing) => {
                 if kind != SlotKind::Var || self.slots[existing.index()].kind != SlotKind::Var {
@@ -271,6 +277,7 @@ impl Lowerer {
             );
         };
         let Some(slot) = self.writable_slot(target) else {
+            self.expression(&assignment.right);
             return Expr::Undefined;
         };
         let value = match op {
@@ -821,11 +828,20 @@ mod tests {
     }
 
     #[test]
-    fn declared_names_shadow_the_constant_globals() {
-        assert_eq!(
-            body("var undefined, NaN; undefined; NaN;"),
-            ["expr (load $0:undefined)", "expr (load $1:NaN)"]
-        );
+    fn declaring_a_global_constant_is_an_error() {
+        for (source, name) in [
+            ("var undefined = 1;", "undefined"),
+            ("let NaN = 1;", "NaN"),
+            ("const Infinity = 1;", "Infinity"),
+        ] {
+            let (line, column, message) = only_error(source);
+
+            assert_eq!((line, column), (1, source.find(name).expect("name") + 1));
+            assert_eq!(
+                message,
+                format!("declaring the global constant `{name}` is not supported yet")
+            );
+        }
     }
 
     #[test]
@@ -839,7 +855,23 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(positions, [(1, 1), (3, 1)], "{errors:?}");
+        assert_eq!(positions, [(1, 1), (3, 1), (3, 5)], "{errors:?}");
+    }
+
+    #[test]
+    fn right_hand_side_of_a_rejected_assignment_is_still_checked() {
+        let errors = errors("const c = 1;\nc = q;\nr = 'x';\n");
+        let messages: Vec<&str> = errors.iter().map(|error| error.message.as_str()).collect();
+
+        assert_eq!(
+            messages,
+            [
+                "cannot assign to `c` because it is a constant",
+                "`q` is not supported yet: it is not declared in this file",
+                "`r` is not supported yet: it is not declared in this file",
+                "a string literal is not supported yet"
+            ]
+        );
     }
 
     #[test]
