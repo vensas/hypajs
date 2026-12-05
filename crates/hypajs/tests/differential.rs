@@ -187,7 +187,7 @@ fn a_disagreement_with_node_fails_with_a_diff() {
 
 #[test]
 fn a_program_hypajs_cannot_build_fails_with_the_diagnostic() {
-    let program = write_program("unbuildable.js", "console.log(typeof 1);\n");
+    let program = write_program("unbuildable.js", "console.log(1n);\n");
     let node_must_not_run =
         |_: &Path| -> Command { panic!("node runs only after a successful build") };
 
@@ -196,8 +196,7 @@ fn a_program_hypajs_cannot_build_fails_with_the_diagnostic() {
     assert_eq!(
         report,
         format!(
-            "{0}: hypajs build failed (exit 1):\n{0}: error: `typeof` is not supported yet: it produces a string, \
-             and hypajs has no strings yet\n",
+            "{0}: hypajs build failed (exit 1):\n{0}:1:13: error: a BigInt literal is not supported yet\n",
             program.display()
         )
     );

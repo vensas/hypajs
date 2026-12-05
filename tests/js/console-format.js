@@ -1,0 +1,17 @@
+console.log("%s is %d years", "Ada", 36);
+console.log("%s|%d|%i|%f|%j|%o|%O|%c|x", "a", "12.5", "12.5", "1.5x", "s", "s", "s", "css");
+console.log("%%", 1);
+console.log("%%");
+console.log("%s");
+console.log("100%", 5);
+console.log("%d %d", 1);
+console.log("%x", 1);
+console.log("%s %s %s %s %s", null, undefined, true, -0, 1.5);
+console.log("%d %d %d %d", "0x10", "", true, null);
+console.log("%i %i %i %f %f", "-0", "1e3", "  0x1F", ".5e1", "Infinityx");
+console.log("%j %j %j %j", NaN, -0, undefined, "a\"b\\c\n");
+console.log("%o %o %o %O", "it's", "a\"b'c", "it's \"q\" `b`", "tab\tnew\nline");
+console.log("%s=%s", "key", "value", "rest", 7, null);
+console.log(1, "%s", 2);
+console.log("café %s", "\u{1F600}");
+console.log("\ud83d%s", "\ude00");
