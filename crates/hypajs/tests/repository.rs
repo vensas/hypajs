@@ -1,11 +1,22 @@
 const CI_WORKFLOW: &str = include_str!("../../../.github/workflows/ci.yml");
 const README: &str = include_str!("../../../README.md");
 
+fn active_workflow_lines() -> Vec<&'static str> {
+    CI_WORKFLOW
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .collect()
+}
+
 #[test]
 fn ci_workflow_runs_required_commands_on_linux_and_macos() {
-    for runner in ["ubuntu-latest", "macos-latest"] {
-        assert!(CI_WORKFLOW.contains(runner), "CI lacks runner {runner}");
-    }
+    let lines = active_workflow_lines();
+
+    assert!(
+        lines.contains(&"os: [ubuntu-latest, macos-latest]"),
+        "CI matrix lacks Linux or macOS"
+    );
     for command in [
         "cargo fmt --check",
         "cargo clippy --workspace --all-targets -- -D warnings",
@@ -13,7 +24,7 @@ fn ci_workflow_runs_required_commands_on_linux_and_macos() {
         "cargo test --workspace",
     ] {
         assert!(
-            CI_WORKFLOW.contains(&format!("run: {command}\n")),
+            lines.contains(&format!("- run: {command}").as_str()),
             "CI lacks step `{command}`"
         );
     }

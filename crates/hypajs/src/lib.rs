@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::process::ExitCode;
 
@@ -15,7 +16,7 @@ const EXIT_USAGE: u8 = 2;
 
 pub fn run<I>(args: I, stdout: &mut dyn Write, stderr: &mut dyn Write) -> io::Result<ExitCode>
 where
-    I: IntoIterator<Item = String>,
+    I: IntoIterator<Item = OsString>,
 {
     let mut args = args.into_iter();
     let Some(first) = args.next() else {
@@ -25,15 +26,16 @@ where
     if let Some(extra) = args.next() {
         return usage_error(&extra, stderr);
     }
-    match first.as_str() {
-        "-V" | "--version" => writeln!(stdout, "hypajs {VERSION}")?,
-        "-h" | "--help" => stdout.write_all(USAGE.as_bytes())?,
+    match first.to_str() {
+        Some("-V" | "--version") => writeln!(stdout, "hypajs {VERSION}")?,
+        Some("-h" | "--help") => stdout.write_all(USAGE.as_bytes())?,
         _ => return usage_error(&first, stderr),
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn usage_error(argument: &str, stderr: &mut dyn Write) -> io::Result<ExitCode> {
+fn usage_error(argument: &OsStr, stderr: &mut dyn Write) -> io::Result<ExitCode> {
+    let argument = argument.to_string_lossy();
     write!(stderr, "error: unexpected argument '{argument}'\n\n{USAGE}")?;
     Ok(ExitCode::from(EXIT_USAGE))
 }
@@ -49,14 +51,13 @@ mod tests {
     }
 
     fn run_with(args: &[&str]) -> Outcome {
+        run_with_os(args.iter().map(OsString::from).collect())
+    }
+
+    fn run_with_os(args: Vec<OsString>) -> Outcome {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let code = run(
-            args.iter().map(|arg| arg.to_string()),
-            &mut stdout,
-            &mut stderr,
-        )
-        .expect("writing to a Vec cannot fail");
+        let code = run(args, &mut stdout, &mut stderr).expect("writing to a Vec cannot fail");
         Outcome {
             code,
             stdout: String::from_utf8(stdout).expect("stdout is UTF-8"),
@@ -120,6 +121,22 @@ mod tests {
             outcome
                 .stderr
                 .starts_with("error: unexpected argument 'extra'\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn argument_that_is_not_utf8_is_a_usage_error() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let outcome = run_with_os(vec![OsString::from_vec(vec![0xff])]);
+
+        assert_eq!(outcome.code, ExitCode::from(EXIT_USAGE));
+        assert_eq!(outcome.stdout, "");
+        assert!(
+            outcome
+                .stderr
+                .starts_with("error: unexpected argument '\u{fffd}'\n")
         );
     }
 }
