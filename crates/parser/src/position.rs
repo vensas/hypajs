@@ -4,6 +4,8 @@ pub struct Position {
     pub column: usize,
 }
 
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
 pub(crate) struct LineIndex<'s> {
     source: &'s str,
     line_starts: Vec<usize>,
@@ -11,7 +13,11 @@ pub(crate) struct LineIndex<'s> {
 
 impl<'s> LineIndex<'s> {
     pub(crate) fn new(source: &'s str) -> Self {
-        let mut line_starts = vec![0];
+        let mut line_starts = vec![
+            source
+                .strip_prefix(BYTE_ORDER_MARK)
+                .map_or(0, |_| BYTE_ORDER_MARK.len_utf8()),
+        ];
         let mut characters = source.char_indices().peekable();
         while let Some((offset, character)) = characters.next() {
             let ends_line = match character {
@@ -30,7 +36,7 @@ impl<'s> LineIndex<'s> {
     }
 
     pub(crate) fn position(&self, offset: usize) -> Position {
-        let mut offset = offset.min(self.source.len());
+        let mut offset = offset.clamp(self.line_starts[0], self.source.len());
         while !self.source.is_char_boundary(offset) {
             offset -= 1;
         }
@@ -91,6 +97,14 @@ mod tests {
         let offset = source.find('x').expect("source contains x");
 
         assert_eq!(position(source, offset), (1, 9));
+    }
+
+    #[test]
+    fn byte_order_mark_is_not_counted_as_a_column() {
+        assert_eq!(position("\u{feff}ab\ncd", 3), (1, 1));
+        assert_eq!(position("\u{feff}ab\ncd", 4), (1, 2));
+        assert_eq!(position("\u{feff}ab\ncd", 0), (1, 1));
+        assert_eq!(position("\u{feff}ab\ncd", 7), (2, 2));
     }
 
     #[test]
