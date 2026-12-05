@@ -4,8 +4,8 @@ use hypajs_parser::SourceError;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression,
     BinaryOperator, BindingPattern, CallExpression, Expression, IdentifierReference, Program,
-    SimpleAssignmentTarget, Statement, UnaryExpression, UnaryOperator, UpdateExpression,
-    UpdateOperator, VariableDeclaration, VariableDeclarationKind,
+    SimpleAssignmentTarget, Statement, TemplateLiteral, UnaryExpression, UnaryOperator,
+    UpdateExpression, UpdateOperator, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_span::GetSpan;
 
@@ -149,6 +149,22 @@ impl Lowerer {
             Expression::NumericLiteral(literal) => Expr::Number(literal.value),
             Expression::BooleanLiteral(literal) => Expr::Boolean(literal.value),
             Expression::NullLiteral(_) => Expr::Null,
+            Expression::StringLiteral(literal) => {
+                Expr::String(literal.value.encode_utf16().collect())
+            }
+            Expression::TemplateLiteral(template) => self.template(template),
+            Expression::StaticMemberExpression(member)
+                if !member.optional && member.property.name == "length" =>
+            {
+                Expr::Get {
+                    object: Box::new(self.expression(&member.object)),
+                    key: Box::new(Expr::String("length".encode_utf16().collect())),
+                }
+            }
+            Expression::ComputedMemberExpression(member) if !member.optional => Expr::Get {
+                object: Box::new(self.expression(&member.object)),
+                key: Box::new(self.expression(&member.expression)),
+            },
             Expression::Identifier(identifier) => self.read(identifier),
             Expression::UnaryExpression(unary) => self.unary(unary),
             Expression::BinaryExpression(binary) => self.binary(binary),
@@ -168,6 +184,40 @@ impl Lowerer {
             }
             _ => self.unsupported(expression.span().start, expression_name(expression)),
         }
+    }
+
+    /// `` `a${x}b` `` lowers to `"a" + ToString(x) + "b"`; a template starts with its first string, or with its
+    /// first substitution when that string is empty.
+    fn template(&mut self, template: &TemplateLiteral<'_>) -> Expr {
+        let mut quasis = template.quasis.iter().map(|quasi| {
+            quasi
+                .value
+                .cooked
+                .map_or_else(Vec::new, |cooked| cooked.encode_utf16().collect())
+        });
+        let mut value = Expr::String(quasis.next().unwrap_or_default());
+        for (expression, quasi) in template.expressions.iter().zip(quasis) {
+            let substitution = Expr::Unary {
+                op: UnaryOp::ToString,
+                operand: Box::new(self.expression(expression)),
+            };
+            value = match value {
+                Expr::String(units) if units.is_empty() => substitution,
+                value => Expr::Binary {
+                    op: BinaryOp::Add,
+                    left: Box::new(value),
+                    right: Box::new(substitution),
+                },
+            };
+            if !quasi.is_empty() {
+                value = Expr::Binary {
+                    op: BinaryOp::Add,
+                    left: Box::new(value),
+                    right: Box::new(Expr::String(quasi)),
+                };
+            }
+        }
+        value
     }
 
     fn read(&mut self, identifier: &IdentifierReference<'_>) -> Expr {
@@ -446,8 +496,6 @@ fn expression_name(expression: &Expression<'_>) -> &'static str {
     match expression {
         Expression::BigIntLiteral(_) => "a BigInt literal",
         Expression::RegExpLiteral(_) => "a regular expression literal",
-        Expression::StringLiteral(_) => "a string literal",
-        Expression::TemplateLiteral(_) => "a template literal",
         Expression::Super(_) => "`super`",
         Expression::ArrayExpression(_) => "an array literal",
         Expression::ArrowFunctionExpression(_) => "an arrow function",
@@ -478,6 +526,8 @@ fn expression_name(expression: &Expression<'_>) -> &'static str {
         Expression::BooleanLiteral(_)
         | Expression::NullLiteral(_)
         | Expression::NumericLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::TemplateLiteral(_)
         | Expression::Identifier(_)
         | Expression::AssignmentExpression(_)
         | Expression::BinaryExpression(_)
@@ -507,7 +557,7 @@ fn assignment_target_name(target: &AssignmentTarget<'_>) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Diagnostic, lower};
+    use crate::{Diagnostic, Expr, Stmt, lower};
 
     fn body(source: &str) -> Vec<String> {
         let program = lower(source).unwrap_or_else(|errors| panic!("{source}: {errors:?}"));
@@ -762,8 +812,11 @@ mod tests {
             ("function f() {}", "a function declaration"),
             ("class A {}", "a class declaration"),
             ("throw 1;", "`throw`"),
-            ("'a' + 1;", "a string literal"),
-            ("`a`;", "a template literal"),
+            ("var t; t`a`;", "a tagged template"),
+            ("var o; o.slice;", "property access"),
+            ("var o; o?.length;", "optional chaining"),
+            ("var o; o.length = 1;", "property access"),
+            ("var o; o[0] = 1;", "property access"),
             ("1n;", "a BigInt literal"),
             ("/a/;", "a regular expression literal"),
             ("[1];", "an array literal"),
@@ -846,7 +899,7 @@ mod tests {
 
     #[test]
     fn every_error_is_reported_in_source_order() {
-        let errors = errors("if (1) {}\nconst c = 1;\nc = 'x';\n");
+        let errors = errors("if (1) {}\nconst c = 1;\nc = [1];\n");
         let positions: Vec<(usize, usize)> = errors
             .iter()
             .map(|error| {
@@ -860,7 +913,7 @@ mod tests {
 
     #[test]
     fn right_hand_side_of_a_rejected_assignment_is_still_checked() {
-        let errors = errors("const c = 1;\nc = q;\nr = 'x';\n");
+        let errors = errors("const c = 1;\nc = q;\nr = [1];\n");
         let messages: Vec<&str> = errors.iter().map(|error| error.message.as_str()).collect();
 
         assert_eq!(
@@ -869,7 +922,55 @@ mod tests {
                 "cannot assign to `c` because it is a constant",
                 "`q` is not supported yet: it is not declared in this file",
                 "`r` is not supported yet: it is not declared in this file",
-                "a string literal is not supported yet"
+                "an array literal is not supported yet"
+            ]
+        );
+    }
+
+    #[test]
+    fn string_literals_lower_to_their_utf16_code_units() {
+        assert_eq!(
+            body(r#"0; 'a'; "b\"c"; ''; 'é\u{1F600}'; '\ud800';"#),
+            [
+                "expr 0",
+                r#"expr "a""#,
+                r#"expr "b\"c""#,
+                r#"expr """#,
+                "expr \"\u{e9}\u{1F600}\"",
+                r#"expr "\u{D800}""#
+            ]
+        );
+        let program = lower("0; '\\ud83d\\ude00x';").expect("lowers");
+        assert_eq!(
+            program.body[1],
+            Stmt::Expr(Expr::String(vec![0xD83D, 0xDE00, 0x78]))
+        );
+    }
+
+    #[test]
+    fn template_literals_add_each_substitution_as_a_string() {
+        assert_eq!(
+            body("var x; `a`; ``; `a${x}b`; `${x}`; `${x}${1}`; `\\n${x}`;"),
+            [
+                r#"expr "a""#,
+                r#"expr """#,
+                r#"expr (add (add "a" (to-string (load $0:x))) "b")"#,
+                "expr (to-string (load $0:x))",
+                "expr (add (to-string (load $0:x)) (to-string 1))",
+                r#"expr (add "\u{A}" (to-string (load $0:x)))"#
+            ]
+        );
+    }
+
+    #[test]
+    fn length_and_computed_member_reads_lower_to_get() {
+        assert_eq!(
+            body("var s; s.length; s[0]; 'ab'[s]; s.length.length;"),
+            [
+                r#"expr (get (load $0:s) "length")"#,
+                "expr (get (load $0:s) 0)",
+                r#"expr (get "ab" (load $0:s))"#,
+                r#"expr (get (get (load $0:s) "length") "length")"#
             ]
         );
     }

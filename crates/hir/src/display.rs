@@ -77,6 +77,7 @@ impl Display for ExprText<'_> {
             Expr::Boolean(value) => write!(f, "{value}"),
             Expr::Null => f.write_str("null"),
             Expr::Undefined => f.write_str("undefined"),
+            Expr::String(units) => write_string(f, units),
             Expr::Load { slot, tdz_check } => {
                 let op = if *tdz_check { "load-tdz" } else { "load" };
                 write!(f, "({op} {})", program.slot_ref(*slot))
@@ -104,6 +105,9 @@ impl Display for ExprText<'_> {
                 program.expr(left),
                 program.expr(right)
             ),
+            Expr::Get { object, key } => {
+                write!(f, "(get {} {})", program.expr(object), program.expr(key))
+            }
             Expr::Sequence(exprs) => write_list(f, program, "sequence", exprs),
             Expr::ConsoleLog(args) => write_list(f, program, "console.log", args),
         }
@@ -116,6 +120,20 @@ fn write_list(f: &mut Formatter<'_>, program: &Program, head: &str, exprs: &[Exp
         write!(f, " {}", program.expr(expr))?;
     }
     f.write_str(")")
+}
+
+/// Quotes a string; `"`, `\`, control characters and lone surrogates are written as escapes.
+fn write_string(f: &mut Formatter<'_>, units: &[u16]) -> fmt::Result {
+    f.write_str("\"")?;
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        match decoded {
+            Ok(c @ ('"' | '\\')) => write!(f, "\\{c}")?,
+            Ok(c) if c.is_control() => write!(f, "\\u{{{:X}}}", u32::from(c))?,
+            Ok(c) => write!(f, "{c}")?,
+            Err(error) => write!(f, "\\u{{{:X}}}", error.unpaired_surrogate())?,
+        }
+    }
+    f.write_str("\"")
 }
 
 fn write_number(f: &mut Formatter<'_>, value: f64) -> fmt::Result {
@@ -132,6 +150,7 @@ fn unary_name(op: UnaryOp) -> &'static str {
     match op {
         UnaryOp::Neg => "neg",
         UnaryOp::ToNumber => "to-number",
+        UnaryOp::ToString => "to-string",
         UnaryOp::Not => "not",
         UnaryOp::TypeOf => "typeof",
         UnaryOp::Void => "void",
@@ -218,6 +237,20 @@ mod tests {
         assert_eq!(
             text,
             "slots\nbody\n  expr (sequence 0.5 1000000000000000000000 NaN Infinity -Infinity 123)\n"
+        );
+    }
+
+    #[test]
+    fn strings_print_quoted_with_escapes() {
+        let units: Vec<u16> = "a\"\\\n\u{e9}\u{1F600}"
+            .encode_utf16()
+            .chain([0xD800])
+            .collect();
+        let text = program(vec![], vec![Stmt::Expr(Expr::String(units))]).to_string();
+
+        assert_eq!(
+            text,
+            "slots\nbody\n  expr \"a\\\"\\\\\\u{A}\u{e9}\u{1F600}\\u{D800}\"\n"
         );
     }
 }
