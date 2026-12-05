@@ -20,10 +20,17 @@ You need [rustup](https://rustup.rs). It installs the Rust version pinned in `ru
 hypajs uses the `clang` that `HYPAJS_CLANG` names. Without it, it tries `clang-22` on `PATH`, then Homebrew's
 `llvm@22`, then `clang` on `PATH`, and accepts only a `clang` from LLVM 22.
 
+The tests also need Node 26.14.0, the version in `.node-version`, as `node` on `PATH`.
+
 ```sh
 cargo build --workspace
 cargo test --workspace
 ```
+
+The differential tests run every program in `tests/js/` with Node and as a binary built by `hypajs build`. They
+fail when stdout or the exit code differ, with a line diff of the two outputs, or when `hypajs build` rejects the
+program, with its error. To test a new JavaScript feature, add a program to `tests/js/`; Node decides what it must
+print.
 
 CI also runs these two checks; run them before you push:
 
