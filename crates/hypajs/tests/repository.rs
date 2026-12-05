@@ -9,6 +9,7 @@ fn ci_workflow_runs_required_commands_on_linux_and_macos() {
     for command in [
         "cargo fmt --check",
         "cargo clippy --workspace --all-targets -- -D warnings",
+        "cargo build --workspace",
         "cargo test --workspace",
     ] {
         assert!(
