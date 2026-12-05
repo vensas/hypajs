@@ -5,3 +5,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+
+[dependencies]
+hypajs-parser = { path = "../parser" }
+oxc_ast.workspace = true
+oxc_span.workspace = true
