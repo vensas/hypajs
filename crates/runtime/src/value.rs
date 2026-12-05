@@ -15,6 +15,9 @@ const TAG_HEAP: u64 = 0xFFFD;
 /// A double is stored as its IEEE 754 bits, with every NaN canonicalised to one quiet NaN. That leaves the
 /// bit patterns whose top 16 bits are `0xFFF9` or above unused by doubles; they carry a tag in the top 16 bits
 /// and a 48-bit payload. Bit patterns that no constructor produces read as NaN.
+///
+/// `==` on `Value` compares the bits, not the JavaScript values: NaN equals NaN, `0.0` differs from `-0.0` and
+/// the int32 `1` differs from the double `1.0`. Use `strict_equals` or `loose_equals` for JavaScript equality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct Value(u64);
