@@ -6,14 +6,19 @@ use std::process::ExitCode;
 
 use hypajs_parser::Diagnostic;
 
+mod link;
+
+pub use link::{CLANG_VARIABLE, LLVM_MAJOR};
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
 Usage: hypajs [OPTIONS] [COMMAND]
 
 Commands:
-  check <FILE>     Parse a JavaScript file and report errors
-  dump-hir <FILE>  Print the HIR of a JavaScript file
+  build <FILE> -o <OUT>  Compile a JavaScript file to a native executable
+  check <FILE>           Parse a JavaScript file and report errors
+  dump-hir <FILE>        Print the HIR of a JavaScript file
 
 Options:
   -h, --help     Print help
@@ -31,6 +36,9 @@ where
         stderr.write_all(USAGE.as_bytes())?;
         return Ok(ExitCode::from(EXIT_USAGE));
     };
+    if first.to_str() == Some("build") {
+        return build_command(args, stderr);
+    }
     if let Some(command @ ("check" | "dump-hir")) = first.to_str() {
         let file = match (args.next(), args.next()) {
             (Some(file), None) => file,
@@ -82,6 +90,65 @@ fn dump_hir(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> io::
         }
         Err(diagnostics) => {
             report(file, &diagnostics, stderr)?;
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn build_command(
+    args: impl Iterator<Item = OsString>,
+    stderr: &mut dyn Write,
+) -> io::Result<ExitCode> {
+    let mut args = args;
+    let mut file = None;
+    let mut output = None;
+    while let Some(argument) = args.next() {
+        if argument == "-o" || argument == "--output" {
+            let Some(path) = args.next() else {
+                write!(stderr, "error: '-o' requires a file\n\n{USAGE}")?;
+                return Ok(ExitCode::from(EXIT_USAGE));
+            };
+            if output.replace(path).is_some() {
+                return usage_error(&argument, stderr);
+            }
+        } else if file.is_none() {
+            file = Some(argument);
+        } else {
+            return usage_error(&argument, stderr);
+        }
+    }
+    let (Some(file), Some(output)) = (file, output) else {
+        write!(
+            stderr,
+            "error: 'build' requires a file and an output file (-o <OUT>)\n\n{USAGE}"
+        )?;
+        return Ok(ExitCode::from(EXIT_USAGE));
+    };
+    build(Path::new(&file), Path::new(&output), stderr)
+}
+
+fn build(file: &Path, output: &Path, stderr: &mut dyn Write) -> io::Result<ExitCode> {
+    let Some(source) = read_source(file, stderr)? else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let program = match hypajs_hir::lower(&source) {
+        Ok(program) => program,
+        Err(diagnostics) => {
+            report(file, &diagnostics, stderr)?;
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let ir = match hypajs_codegen::emit_ir(&program) {
+        Ok(ir) => ir,
+        Err(error) => {
+            writeln!(stderr, "{}: error: {error}", file.display())?;
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    match link::link(&ir, output, stderr) {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(message) => {
+            writeln!(stderr, "error: {message}")?;
             Ok(ExitCode::FAILURE)
         }
     }
@@ -344,6 +411,80 @@ mod tests {
 
         assert_eq!(outcome.code, ExitCode::FAILURE);
         assert_eq!(outcome.stdout, "");
+        assert!(
+            outcome
+                .stderr
+                .starts_with(&format!("error: cannot read '{file}': ")),
+            "{}",
+            outcome.stderr
+        );
+    }
+
+    #[test]
+    fn help_lists_the_build_command() {
+        let outcome = run_with(&["--help"]);
+
+        assert!(
+            outcome.stdout.contains("  build <FILE> -o <OUT>  "),
+            "{}",
+            outcome.stdout
+        );
+    }
+
+    #[test]
+    fn build_without_an_output_file_is_a_usage_error() {
+        for args in [
+            &["build", "app.js"][..],
+            &["build"],
+            &["build", "-o", "app"],
+        ] {
+            let outcome = run_with(args);
+
+            assert_eq!(outcome.code, ExitCode::from(EXIT_USAGE), "{args:?}");
+            assert_eq!(outcome.stdout, "");
+            assert_eq!(
+                outcome.stderr,
+                format!("error: 'build' requires a file and an output file (-o <OUT>)\n\n{USAGE}")
+            );
+        }
+    }
+
+    #[test]
+    fn build_with_a_dangling_output_flag_is_a_usage_error() {
+        let outcome = run_with(&["build", "app.js", "-o"]);
+
+        assert_eq!(outcome.code, ExitCode::from(EXIT_USAGE));
+        assert_eq!(
+            outcome.stderr,
+            format!("error: '-o' requires a file\n\n{USAGE}")
+        );
+    }
+
+    #[test]
+    fn build_with_two_files_or_two_outputs_is_a_usage_error() {
+        let two_files = run_with(&["build", "app.js", "second.js", "-o", "app"]);
+        let two_outputs = run_with(&["build", "app.js", "-o", "app", "--output", "other"]);
+
+        assert_eq!(two_files.code, ExitCode::from(EXIT_USAGE));
+        assert!(
+            two_files
+                .stderr
+                .starts_with("error: unexpected argument 'second.js'\n")
+        );
+        assert_eq!(two_outputs.code, ExitCode::from(EXIT_USAGE));
+        assert!(
+            two_outputs
+                .stderr
+                .starts_with("error: unexpected argument '--output'\n")
+        );
+    }
+
+    #[test]
+    fn build_of_an_unreadable_file_exits_one_and_names_the_file() {
+        let file = fixture("does-not-exist.js");
+        let outcome = run_with(&["build", &file, "-o", "app"]);
+
+        assert_eq!(outcome.code, ExitCode::FAILURE);
         assert!(
             outcome
                 .stderr
