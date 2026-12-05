@@ -89,6 +89,9 @@ dependencies = [
 [[package]]
 name = "hypajs"
 version = "0.1.0"
+dependencies = [
+ "hypajs-parser",
+]
 
 [[package]]
 name = "hypajs-codegen"

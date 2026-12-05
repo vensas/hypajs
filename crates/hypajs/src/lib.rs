@@ -1,11 +1,16 @@
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
-Usage: hypajs [OPTIONS]
+Usage: hypajs [OPTIONS] [COMMAND]
+
+Commands:
+  check <FILE>  Parse a JavaScript file and report errors
 
 Options:
   -h, --help     Print help
@@ -23,6 +28,16 @@ where
         stderr.write_all(USAGE.as_bytes())?;
         return Ok(ExitCode::from(EXIT_USAGE));
     };
+    if first == "check" {
+        return match (args.next(), args.next()) {
+            (Some(file), None) => check(Path::new(&file), stderr),
+            (Some(_), Some(extra)) => usage_error(&extra, stderr),
+            (None, _) => {
+                write!(stderr, "error: 'check' requires a file\n\n{USAGE}")?;
+                Ok(ExitCode::from(EXIT_USAGE))
+            }
+        };
+    }
     if let Some(extra) = args.next() {
         return usage_error(&extra, stderr);
     }
@@ -32,6 +47,34 @@ where
         _ => return usage_error(&first, stderr),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn check(file: &Path, stderr: &mut dyn Write) -> io::Result<ExitCode> {
+    let name = file.display();
+    let source = match fs::read_to_string(file) {
+        Ok(source) => source,
+        Err(error) => {
+            writeln!(stderr, "error: cannot read '{name}': {error}")?;
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let diagnostics = hypajs_parser::check(&source);
+    for diagnostic in &diagnostics {
+        let message = &diagnostic.message;
+        match diagnostic.position {
+            Some(position) => writeln!(
+                stderr,
+                "{name}:{}:{}: error: {message}",
+                position.line, position.column
+            )?,
+            None => writeln!(stderr, "{name}: error: {message}")?,
+        }
+    }
+    Ok(if diagnostics.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 fn usage_error(argument: &OsStr, stderr: &mut dyn Write) -> io::Result<ExitCode> {
@@ -88,6 +131,100 @@ mod tests {
             assert_eq!(outcome.stdout, USAGE);
             assert_eq!(outcome.stderr, "");
         }
+    }
+
+    #[test]
+    fn help_lists_the_check_command() {
+        let outcome = run_with(&["--help"]);
+
+        assert!(
+            outcome.stdout.contains("  check <FILE>  "),
+            "{}",
+            outcome.stdout
+        );
+    }
+
+    fn fixture(name: &str) -> String {
+        format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    #[test]
+    fn check_of_a_valid_file_succeeds_without_output() {
+        let outcome = run_with(&["check", &fixture("valid.js")]);
+
+        assert_eq!(outcome.code, ExitCode::SUCCESS);
+        assert_eq!(outcome.stdout, "");
+        assert_eq!(outcome.stderr, "");
+    }
+
+    #[test]
+    fn check_prints_file_line_column_and_message_for_each_diagnostic() {
+        let file = fixture("syntax-error.js");
+        let outcome = run_with(&["check", &file]);
+
+        assert_eq!(outcome.code, ExitCode::FAILURE);
+        assert_eq!(outcome.stdout, "");
+        assert_eq!(
+            outcome.stderr,
+            format!("{file}:2:11: error: Unexpected token\n")
+        );
+    }
+
+    #[test]
+    fn check_without_a_file_is_a_usage_error() {
+        let outcome = run_with(&["check"]);
+
+        assert_eq!(outcome.code, ExitCode::from(EXIT_USAGE));
+        assert_eq!(outcome.stdout, "");
+        assert_eq!(
+            outcome.stderr,
+            format!("error: 'check' requires a file\n\n{USAGE}")
+        );
+    }
+
+    #[test]
+    fn check_with_two_files_is_a_usage_error() {
+        let outcome = run_with(&["check", &fixture("valid.js"), "second.js"]);
+
+        assert_eq!(outcome.code, ExitCode::from(EXIT_USAGE));
+        assert_eq!(outcome.stdout, "");
+        assert!(
+            outcome
+                .stderr
+                .starts_with("error: unexpected argument 'second.js'\n")
+        );
+    }
+
+    #[test]
+    fn unreadable_file_exits_one_and_names_the_file() {
+        let file = fixture("does-not-exist.js");
+        let outcome = run_with(&["check", &file]);
+
+        assert_eq!(outcome.code, ExitCode::FAILURE);
+        assert_eq!(outcome.stdout, "");
+        assert!(
+            outcome
+                .stderr
+                .starts_with(&format!("error: cannot read '{file}': ")),
+            "{}",
+            outcome.stderr
+        );
+    }
+
+    #[test]
+    fn file_that_is_not_utf8_is_reported_as_unreadable() {
+        let file = fixture("not-utf8.js");
+        let outcome = run_with(&["check", &file]);
+
+        assert_eq!(outcome.code, ExitCode::FAILURE);
+        assert_eq!(outcome.stdout, "");
+        assert!(
+            outcome
+                .stderr
+                .starts_with(&format!("error: cannot read '{file}': ")),
+            "{}",
+            outcome.stderr
+        );
     }
 
     #[test]
