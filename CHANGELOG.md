@@ -15,3 +15,8 @@
   `console.log` calls lower to a desugared form with variables resolved to slots and temporal-dead-zone checks.
   Assigning to a `const`, redeclaring a `let` or `const` and unsupported constructs are compile errors.
 - Add `hypajs dump-hir <file>`, which prints the HIR of a file.
+- Add `hypajs build <file> -o <out>`, which compiles the HIR to LLVM IR and links it with the runtime into a native
+  executable through `clang` from LLVM 22. Every value is boxed and every operation is a runtime call. `typeof` is a
+  build error until strings exist.
+- Add `console.log` to the runtime for undefined, null, booleans and numbers, with Node's number formatting.
+- CI installs LLVM 22 on Linux and macOS.

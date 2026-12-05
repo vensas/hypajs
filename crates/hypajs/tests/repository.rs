@@ -36,3 +36,26 @@ fn readme_documents_build_and_test() {
         assert!(README.contains(command), "README lacks `{command}`");
     }
 }
+
+#[test]
+fn ci_installs_the_pinned_llvm_on_linux_and_macos() {
+    let lines = active_workflow_lines();
+    let major = hypajs::LLVM_MAJOR;
+
+    for install in [
+        format!("sudo apt-get install -y clang-{major}"),
+        format!("brew install llvm@{major}"),
+    ] {
+        assert!(lines.contains(&install.as_str()), "CI lacks `{install}`");
+    }
+}
+
+#[test]
+fn readme_names_the_pinned_llvm() {
+    let major = hypajs::LLVM_MAJOR;
+
+    assert!(
+        README.contains(&format!("LLVM {major}")),
+        "README lacks LLVM {major}"
+    );
+}
