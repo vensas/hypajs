@@ -21,10 +21,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: >-
-          ${{ github.event_name == 'pull_request'
-          && fromJSON('["ubuntu-latest"]')
-          || fromJSON('["ubuntu-latest", "macos-latest"]') }}
+        os: [ubuntu-latest, macos-latest]
+        exclude:
+          - os: ${{ github.event_name == 'pull_request' && 'macos-latest' || 'none' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
