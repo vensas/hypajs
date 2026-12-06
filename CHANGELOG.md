@@ -27,3 +27,5 @@
 - Add strings: string and template literals, concatenation with `+`, `length` and index access in UTF-16 code units,
   string comparison, ToString and ToNumber. The runtime stores a string as Latin-1 when it fits and as UTF-16
   otherwise, behind its own NaN-box tag. `typeof` now builds, and `console.log` follows Node's format specifiers.
+- CI checks pull requests on Linux only and checks pushes to `main` and manual runs on Linux and macOS. Each
+  check times out after 30 minutes.
