@@ -105,7 +105,7 @@ fn deeply_nested_expression_is_lowered_without_a_crash() {
 fn unsupported_construct_in_deeply_nested_code_is_reported_without_a_crash() {
     const DEPTH: usize = 10_000;
     let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("deeply-nested-unsupported.js");
-    let source = format!("{}'a'{};\n", "-(".repeat(DEPTH), ")".repeat(DEPTH));
+    let source = format!("{}1n{};\n", "-(".repeat(DEPTH), ")".repeat(DEPTH));
     fs::write(&file, source).expect("test file is written");
 
     let output = dump_hir(&file);
@@ -113,7 +113,7 @@ fn unsupported_construct_in_deeply_nested_code_is_reported_without_a_crash() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
     assert!(
-        stderr.ends_with("error: a string literal is not supported yet\n"),
+        stderr.ends_with("error: a BigInt literal is not supported yet\n"),
         "{stderr}"
     );
 }

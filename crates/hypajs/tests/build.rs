@@ -79,24 +79,29 @@ fn write_source(name: &str, source: &str) -> PathBuf {
 }
 
 #[test]
-fn typeof_is_rejected_until_strings_exist() {
-    let source = write_source("typeof.js", "console.log(typeof 1);\n");
-    let binary = output_path("typeof");
-
-    let output = hypajs(&[
-        OsStr::new("build"),
-        source.as_os_str(),
-        OsStr::new("-o"),
-        binary.as_os_str(),
-    ]);
+fn reading_a_property_of_undefined_is_an_uncaught_type_error() {
+    let output = build_and_run(
+        "property",
+        &Path::new(PROGRAMS).join("property-of-undefined.js"),
+    );
 
     assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "before\n");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        format!(
-            "{}: error: `typeof` is not supported yet: it produces a string, and hypajs has no strings yet\n",
-            source.display()
-        )
+        "Uncaught TypeError: Cannot read properties of undefined (reading 'length')\n"
+    );
+}
+
+#[test]
+fn a_string_beyond_the_maximum_length_is_an_uncaught_range_error() {
+    let output = build_and_run("too-long", &Path::new(PROGRAMS).join("string-too-long.js"));
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "268435456\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "Uncaught RangeError: Invalid string length\n"
     );
 }
 

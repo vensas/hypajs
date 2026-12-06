@@ -4,7 +4,7 @@
 use std::fmt::{self, Write};
 
 use hypajs_hir::{BinaryOp, Expr, Program, SlotId, SlotKind, Stmt, UnaryOp};
-use hypajs_runtime::Value;
+use hypajs_runtime::{Encoding, HEADER_SIZE, Value};
 
 /// A HIR construct that the code generator cannot translate yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +28,9 @@ declare i64 @hypajs_div(i64, i64)
 declare i64 @hypajs_rem(i64, i64)
 declare i64 @hypajs_neg(i64)
 declare i64 @hypajs_to_number_value(i64)
+declare i64 @hypajs_to_string(i64)
+declare i64 @hypajs_typeof_value(i64)
+declare i64 @hypajs_get_property(i64, i64)
 declare zeroext i1 @hypajs_to_boolean(i64)
 declare zeroext i1 @hypajs_loose_equals(i64, i64)
 declare zeroext i1 @hypajs_strict_equals(i64, i64)
@@ -129,6 +132,7 @@ impl<'a> Emitter<'a> {
             Expr::Boolean(value) => constant(Value::from_bool(*value).to_bits()),
             Expr::Null => constant(Value::NULL.to_bits()),
             Expr::Undefined => constant(Value::UNDEFINED.to_bits()),
+            Expr::String(units) => self.string(units),
             Expr::Load { slot, tdz_check } => {
                 if *tdz_check {
                     self.throw_tdz(*slot);
@@ -157,6 +161,11 @@ impl<'a> Emitter<'a> {
                 let right = self.expression(right)?;
                 self.binary(*op, &left, &right)
             }
+            Expr::Get { object, key } => {
+                let object = self.expression(object)?;
+                let key = self.expression(key)?;
+                self.call_value("hypajs_get_property", &[&object, &key])
+            }
             Expr::Sequence(expressions) => {
                 let mut value = constant(Value::UNDEFINED.to_bits());
                 for expression in expressions {
@@ -175,23 +184,60 @@ impl<'a> Emitter<'a> {
         self.line(format_args!("store i64 {value}, ptr %slot.{}", slot.0));
     }
 
+    /// A string literal is a constant global with the runtime's string layout; its value is the global's address
+    /// with the string tag.
+    fn string(&mut self, units: &[u16]) -> String {
+        let global = format!("@string.{}", self.next_global);
+        self.next_global += 1;
+        let length = units.len();
+        let reserved = HEADER_SIZE - 5;
+        let (encoding, data_type, data) = if units.iter().all(|&unit| unit <= 0xFF) {
+            let bytes: Vec<u8> = units.iter().map(|&unit| unit as u8).collect();
+            (
+                Encoding::Latin1,
+                format!("[{length} x i8]"),
+                format!("c\"{}\"", escape(&bytes)),
+            )
+        } else {
+            let units = units
+                .iter()
+                .map(|unit| format!("i16 {unit}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                Encoding::Utf16,
+                format!("[{length} x i16]"),
+                format!("[{units}]"),
+            )
+        };
+        let _ = writeln!(
+            self.globals,
+            "{global} = private unnamed_addr constant {{ i32, i8, [{reserved} x i8], {data_type} }} \
+             {{ i32 {length}, i8 {}, [{reserved} x i8] zeroinitializer, {data_type} {data} }}, align 8",
+            encoding as u8
+        );
+        let address = self.register();
+        self.line(format_args!("{address} = ptrtoint ptr {global} to i64"));
+        let value = self.register();
+        self.line(format_args!(
+            "{value} = or i64 {address}, {}",
+            Value::STRING_TAG as i64
+        ));
+        value
+    }
+
     fn unary(&mut self, op: UnaryOp, operand: &Expr) -> Result<String, CodegenError> {
-        if op == UnaryOp::TypeOf {
-            return Err(CodegenError {
-                message: "`typeof` is not supported yet: it produces a string, and hypajs has no strings yet"
-                    .to_owned(),
-            });
-        }
         let operand = self.expression(operand)?;
         Ok(match op {
             UnaryOp::Neg => self.call_value("hypajs_neg", &[&operand]),
             UnaryOp::ToNumber => self.call_value("hypajs_to_number_value", &[&operand]),
+            UnaryOp::ToString => self.call_value("hypajs_to_string", &[&operand]),
+            UnaryOp::TypeOf => self.call_value("hypajs_typeof_value", &[&operand]),
             UnaryOp::Not => {
                 let truthy = self.call_bool("hypajs_to_boolean", &[&operand]);
                 self.boolean(&truthy, false)
             }
             UnaryOp::Void => constant(Value::UNDEFINED.to_bits()),
-            UnaryOp::TypeOf => unreachable!("handled above"),
         })
     }
 
@@ -471,15 +517,56 @@ mod tests {
     }
 
     #[test]
-    fn typeof_is_reported_as_unsupported() {
-        let program = hypajs_hir::lower("console.log(typeof 1);").unwrap();
+    fn a_latin1_literal_is_a_one_byte_per_unit_global_tagged_as_a_string() {
+        let ir = ir("0; 'h\\u00e9';");
 
-        assert_eq!(
-            emit_ir(&program),
-            Err(CodegenError {
-                message: "`typeof` is not supported yet: it produces a string, and hypajs has no strings yet"
-                    .to_owned()
-            })
+        assert!(
+            ir.contains(
+                "@string.0 = private unnamed_addr constant { i32, i8, [3 x i8], [2 x i8] } \
+                 { i32 2, i8 0, [3 x i8] zeroinitializer, [2 x i8] c\"h\\E9\" }, align 8"
+            ),
+            "{ir}"
+        );
+        assert!(ir.contains("%r0 = ptrtoint ptr @string.0 to i64"), "{ir}");
+        assert!(
+            ir.contains(&format!("%r1 = or i64 %r0, {}", Value::STRING_TAG as i64)),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_literal_beyond_latin1_is_a_utf16_global() {
+        let ir = ir("0; 'a\\u0100\\ud800';");
+
+        assert!(
+            ir.contains(
+                "@string.0 = private unnamed_addr constant { i32, i8, [3 x i8], [3 x i16] } \
+                 { i32 3, i8 1, [3 x i8] zeroinitializer, [3 x i16] [i16 97, i16 256, i16 55296] }, align 8"
+            ),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn the_empty_string_is_a_global_without_units() {
+        assert!(
+            ir("0; '';")
+                .contains("{ i32 0, i8 0, [3 x i8] zeroinitializer, [0 x i8] c\"\" }, align 8")
+        );
+    }
+
+    #[test]
+    fn typeof_to_string_and_property_reads_call_the_runtime() {
+        let ir = ir("var s; typeof s; `${s}`; s.length;");
+
+        assert!(
+            ir.contains("call i64 @hypajs_typeof_value(i64 %r0)"),
+            "{ir}"
+        );
+        assert!(ir.contains("call i64 @hypajs_to_string(i64 %r2)"), "{ir}");
+        assert!(
+            ir.contains("= call i64 @hypajs_get_property(i64 %r4, i64 %r6)"),
+            "{ir}"
         );
     }
 

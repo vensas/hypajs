@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 
 use crate::convert::{self, TypeOf};
+use crate::error::JsError;
 use crate::value::{Kind, Value};
 use crate::{ops, print};
 
@@ -21,9 +22,27 @@ pub extern "C" fn hypajs_typeof(value: Value) -> TypeOf {
     convert::type_of(value)
 }
 
+/// `typeof` as a string value.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_typeof_value(value: Value) -> Value {
+    Value::from_string(convert::type_of(value).as_js_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_to_string(value: Value) -> Value {
+    Value::from_string(convert::to_string(value))
+}
+
+/// Throws an uncaught RangeError when a concatenation exceeds the maximum string length.
 #[unsafe(no_mangle)]
 pub extern "C" fn hypajs_add(left: Value, right: Value) -> Value {
-    ops::add(left, right)
+    ops::add(left, right).unwrap_or_else(|error| error.throw())
+}
+
+/// Throws an uncaught TypeError when `object` is undefined or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_get_property(object: Value, key: Value) -> Value {
+    ops::get_property(object, key).unwrap_or_else(|error| error.throw())
 }
 
 #[unsafe(no_mangle)]
@@ -118,10 +137,5 @@ pub unsafe extern "C" fn hypajs_console_log(values: *const Value, count: usize) 
 pub unsafe extern "C" fn hypajs_throw_tdz(name: *const u8, length: usize) -> ! {
     let name = unsafe { std::slice::from_raw_parts(name, length) };
     let name = String::from_utf8_lossy(name);
-    let _ = io::stdout().flush();
-    let _ = writeln!(
-        io::stderr(),
-        "Uncaught ReferenceError: Cannot access '{name}' before initialization"
-    );
-    std::process::exit(1)
+    JsError::ReferenceError(format!("Cannot access '{name}' before initialization")).throw()
 }

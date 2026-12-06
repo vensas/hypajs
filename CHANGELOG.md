@@ -24,3 +24,6 @@
   and fails with a line diff when stdout or the exit code differ, or with the compiler's error when the build fails.
   The end-to-end programs moved there from `crates/hypajs/tests/build/`, without their recorded output.
 - Pin Node 26.14.0 in `.node-version`; CI installs it on Linux and macOS.
+- Add strings: string and template literals, concatenation with `+`, `length` and index access in UTF-16 code units,
+  string comparison, ToString and ToNumber. The runtime stores a string as Latin-1 when it fits and as UTF-16
+  otherwise, behind its own NaN-box tag. `typeof` now builds, and `console.log` follows Node's format specifiers.

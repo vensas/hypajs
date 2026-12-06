@@ -46,6 +46,8 @@ pub enum Expr {
     Boolean(bool),
     Null,
     Undefined,
+    /// The UTF-16 code units of a string; lone surrogates are kept.
+    String(Vec<u16>),
     /// With `tdz_check`, reading the slot before its `init` statement throws a ReferenceError.
     Load {
         slot: SlotId,
@@ -67,6 +69,11 @@ pub enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    /// Reads the property `key` of `object`; reading one of `undefined` or `null` throws a TypeError.
+    Get {
+        object: Box<Expr>,
+        key: Box<Expr>,
+    },
     /// Evaluates every expression in order; the value is the last one's.
     Sequence(Vec<Expr>),
     ConsoleLog(Vec<Expr>),
@@ -76,6 +83,7 @@ pub enum Expr {
 pub enum UnaryOp {
     Neg,
     ToNumber,
+    ToString,
     Not,
     TypeOf,
     Void,

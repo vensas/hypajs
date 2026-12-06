@@ -1,0 +1,5 @@
+slots
+  $0 let s
+body
+  init $0:s "café \"😀\"\u{A}"
+  expr (console.log (add (load $0:s) 1) (add (add "n = " (to-string (get (load $0:s) "length"))) "!") (get (load $0:s) 0) (typeof (load $0:s)))

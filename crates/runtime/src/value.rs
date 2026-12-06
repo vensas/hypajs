@@ -1,5 +1,7 @@
 use std::ptr::NonNull;
 
+use crate::string::JsString;
+
 const CANONICAL_NAN: u64 = 0x7FF8_0000_0000_0000;
 const TAG_SHIFT: u32 = 48;
 const PAYLOAD_MASK: u64 = (1 << TAG_SHIFT) - 1;
@@ -9,6 +11,7 @@ const TAG_BOOLEAN: u64 = 0xFFFA;
 const TAG_UNDEFINED: u64 = 0xFFFB;
 const TAG_NULL: u64 = 0xFFFC;
 const TAG_HEAP: u64 = 0xFFFD;
+const TAG_STRING: u64 = 0xFFFE;
 
 /// A JavaScript value in 64 bits.
 ///
@@ -30,6 +33,7 @@ pub enum Kind {
     Int32(i32),
     Double(f64),
     HeapPointer(NonNull<u8>),
+    String(JsString),
 }
 
 impl Value {
@@ -60,6 +64,20 @@ impl Value {
         (address <= PAYLOAD_MASK).then_some(Value(TAG_HEAP << TAG_SHIFT | address))
     }
 
+    /// The bits a string value adds to the address of its header. Code that builds a string value from an address
+    /// must make sure that the address fits 48 bits.
+    pub const STRING_TAG: u64 = TAG_STRING << TAG_SHIFT;
+
+    /// Panics when the address does not fit the 48-bit payload; heap addresses do on Linux and macOS.
+    pub fn from_string(string: JsString) -> Value {
+        let address = string.as_ptr().as_ptr().expose_provenance() as u64;
+        assert!(
+            address <= PAYLOAD_MASK,
+            "string address {address:#x} beyond 48 bits"
+        );
+        Value(Value::STRING_TAG | address)
+    }
+
     pub const fn from_bits(bits: u64) -> Value {
         Value(bits)
     }
@@ -77,6 +95,10 @@ impl Value {
             TAG_NULL => Kind::Null,
             TAG_HEAP => NonNull::new(std::ptr::with_exposed_provenance_mut(payload as usize))
                 .map_or(Kind::Double(f64::NAN), Kind::HeapPointer),
+            TAG_STRING => NonNull::new(std::ptr::with_exposed_provenance_mut(payload as usize))
+                .map_or(Kind::Double(f64::NAN), |pointer| {
+                    Kind::String(unsafe { JsString::from_raw(pointer) })
+                }),
             _ => Kind::Double(f64::from_bits(self.0)),
         }
     }
@@ -106,6 +128,13 @@ impl Value {
     pub fn as_f64(self) -> Option<f64> {
         match self.kind() {
             Kind::Double(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn as_string(self) -> Option<JsString> {
+        match self.kind() {
+            Kind::String(string) => Some(string),
             _ => None,
         }
     }
@@ -229,6 +258,20 @@ mod tests {
             let number = Value::from_bits(bits).as_f64();
             assert!(number.is_some_and(f64::is_nan), "{bits:#x}");
         }
+    }
+
+    #[test]
+    fn a_string_round_trips_with_its_own_tag() {
+        let string = JsString::new("text");
+        let value = Value::from_string(string);
+
+        assert_eq!(value.to_bits() >> TAG_SHIFT, TAG_STRING);
+        assert_eq!(value.as_string(), Some(string));
+        assert_eq!(value.as_heap_ptr(), None);
+        assert_eq!(
+            Value::from_heap_ptr(string.as_ptr()).unwrap().as_string(),
+            None
+        );
     }
 
     #[test]
