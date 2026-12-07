@@ -1,6 +1,6 @@
 use hypajs_runtime::{
-    JsString, TypeOf, Value, hypajs_add, hypajs_call, hypajs_console_log, hypajs_div,
-    hypajs_get_property, hypajs_greater_equal, hypajs_greater_than, hypajs_less_equal,
+    JsString, TypeOf, Value, hypajs_add, hypajs_argument, hypajs_call, hypajs_console_log,
+    hypajs_div, hypajs_get_property, hypajs_greater_equal, hypajs_greater_than, hypajs_less_equal,
     hypajs_less_than, hypajs_loose_equals, hypajs_mul, hypajs_neg, hypajs_new_function, hypajs_rem,
     hypajs_strict_equals, hypajs_sub, hypajs_to_boolean, hypajs_to_number, hypajs_to_number_value,
     hypajs_to_string, hypajs_typeof, hypajs_typeof_value,
@@ -189,4 +189,15 @@ fn a_function_made_through_the_c_abi_is_called_with_its_arguments() {
 
 fn get_length(value: Value) -> Value {
     hypajs_get_property(value, string("length"))
+}
+
+#[test]
+fn an_argument_beyond_the_count_is_undefined() {
+    let arguments = [int(1), int(2)];
+
+    unsafe {
+        assert_eq!(hypajs_argument(arguments.as_ptr(), 2, 1), int(2));
+        assert_eq!(hypajs_argument(arguments.as_ptr(), 2, 2), Value::UNDEFINED);
+        assert_eq!(hypajs_argument(std::ptr::null(), 0, 0), Value::UNDEFINED);
+    }
 }

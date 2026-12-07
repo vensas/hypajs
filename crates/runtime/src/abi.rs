@@ -154,6 +154,24 @@ pub extern "C" fn hypajs_new_function(
     Function::new(code, name, length, source).as_value()
 }
 
+/// The argument at `index`, or `undefined` beyond the `count` arguments of the call.
+///
+/// # Safety
+///
+/// `arguments` points to `count` initialised values, or `count` is 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hypajs_argument(
+    arguments: *const Value,
+    count: usize,
+    index: usize,
+) -> Value {
+    if index < count {
+        unsafe { *arguments.add(index) }
+    } else {
+        Value::UNDEFINED
+    }
+}
+
 /// Calls `callee` with `count` arguments. Throws an uncaught TypeError when `callee` is not a function; `text` names
 /// the callee in its message.
 ///
