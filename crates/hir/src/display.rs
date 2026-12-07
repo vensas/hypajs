@@ -20,6 +20,9 @@ impl Display for Program {
             if slot.shared {
                 write!(f, " shared")?;
             }
+            if slot.captured {
+                write!(f, " captured")?;
+            }
             writeln!(f)?;
         }
         writeln!(f, "body")?;
@@ -39,6 +42,13 @@ impl Display for Program {
             }
             if let Some(slot) = function.self_slot {
                 writeln!(f, "  self {}", self.slot_ref(slot))?;
+            }
+            if !function.captures.is_empty() {
+                write!(f, "  captures")?;
+                for slot in &function.captures {
+                    write!(f, " {}", self.slot_ref(*slot))?;
+                }
+                writeln!(f)?;
             }
             writeln!(f, "  body")?;
             self.write_statements(f, &function.body, 2)?;
@@ -67,6 +77,7 @@ impl Program {
                 )
             }
             Stmt::Expr(value) => writeln!(f, "{indent}expr {}", self.expr(value)),
+            Stmt::NewCell(slot) => writeln!(f, "{indent}cell {}", self.slot_ref(*slot)),
             Stmt::Block { target, body } => {
                 write!(f, "{indent}block")?;
                 if let Some(target) = target {
@@ -94,6 +105,7 @@ impl Program {
                 update,
                 body,
                 test_first,
+                fresh,
             } => {
                 write!(f, "{indent}loop #{}", target.0)?;
                 if let Some(test) = test {
@@ -102,6 +114,12 @@ impl Program {
                 }
                 if let Some(update) = update {
                     write!(f, " update {}", self.expr(update))?;
+                }
+                if !fresh.is_empty() {
+                    write!(f, " fresh")?;
+                    for slot in fresh {
+                        write!(f, " {}", self.slot_ref(*slot))?;
+                    }
                 }
                 writeln!(f)?;
                 self.write_statements(f, body, depth + 1)
@@ -319,11 +337,13 @@ mod tests {
                     kind: SlotKind::Let,
                     name: Some("a".to_owned()),
                     shared: false,
+                    captured: false,
                 },
                 Slot {
                     kind: SlotKind::Temp,
                     name: None,
                     shared: false,
+                    captured: false,
                 },
             ],
             vec![
@@ -346,6 +366,35 @@ mod tests {
         assert_eq!(
             text,
             "slots\n  $0 let a\n  $1 temp\nbody\n  init $0:a 1\n  expr (store $1 (load-tdz $0:a))\n"
+        );
+    }
+
+    #[test]
+    fn captured_slots_print_their_flag_cells_and_per_iteration_copies() {
+        let text = program(
+            vec![Slot {
+                kind: SlotKind::Let,
+                name: Some("i".to_owned()),
+                shared: false,
+                captured: true,
+            }],
+            vec![
+                Stmt::NewCell(SlotId(0)),
+                Stmt::Loop {
+                    target: TargetId(0),
+                    test: None,
+                    update: None,
+                    body: vec![],
+                    test_first: true,
+                    fresh: vec![SlotId(0)],
+                },
+            ],
+        )
+        .to_string();
+
+        assert_eq!(
+            text,
+            "slots\n  $0 let i captured\nbody\n  cell $0:i\n  loop #0 fresh $0:i\n"
         );
     }
 
@@ -406,6 +455,7 @@ mod tests {
                     update: Some(Expr::Number(1.0)),
                     body: vec![Stmt::Continue(TargetId(1))],
                     test_first: true,
+                    fresh: vec![],
                 },
                 Stmt::Loop {
                     target: TargetId(2),
@@ -416,6 +466,7 @@ mod tests {
                         body: vec![],
                     }],
                     test_first: false,
+                    fresh: vec![],
                 },
                 Stmt::Loop {
                     target: TargetId(3),
@@ -423,6 +474,7 @@ mod tests {
                     update: None,
                     body: vec![Stmt::Break(TargetId(3))],
                     test_first: true,
+                    fresh: vec![],
                 },
             ],
         )

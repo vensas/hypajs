@@ -1,5 +1,8 @@
-//! Function objects. A function is a heap object that holds the compiled code, its name, its parameter count and its
-//! source text.
+//! Function objects. A function is a heap object that holds the compiled code, its name, its parameter count, its
+//! source text and the cells of the variables it captures.
+//!
+//! A cell is a heap slot that holds the value of one captured variable. The frame that declares the variable and every
+//! function object that captures it point to the same cell, so a write through one is seen through all.
 
 use crate::object::{ObjectHeader, ObjectKind};
 use crate::string::JsString;
@@ -17,17 +20,38 @@ pub struct Function {
     name: JsString,
     source: JsString,
     length: usize,
+    captures: &'static [Cell],
+}
+
+/// A pointer to the heap slot of a captured variable.
+pub type Cell = *mut Value;
+
+/// Allocates a cell holding `value`. It is never freed.
+pub fn new_cell(value: Value) -> Cell {
+    Box::leak(Box::new(value))
 }
 
 impl Function {
-    /// Allocates a function object. It is never freed.
+    /// Allocates a function object that captures nothing. It is never freed.
     pub fn new(code: Code, name: JsString, length: usize, source: JsString) -> &'static Function {
+        Function::closure(code, name, length, source, Vec::new())
+    }
+
+    /// Allocates a function object that holds the cells of its captured variables. It is never freed.
+    pub fn closure(
+        code: Code,
+        name: JsString,
+        length: usize,
+        source: JsString,
+        captures: Vec<Cell>,
+    ) -> &'static Function {
         Box::leak(Box::new(Function {
             header: ObjectHeader::new(ObjectKind::Function),
             code,
             name,
             source,
             length,
+            captures: Box::leak(captures.into_boxed_slice()),
         }))
     }
 
@@ -48,6 +72,11 @@ impl Function {
     /// The source text, which ToString returns.
     pub fn source(&self) -> JsString {
         self.source
+    }
+
+    /// The cell of the captured variable at `index`, in the order the compiler listed the captures.
+    pub fn capture(&self, index: usize) -> Option<Cell> {
+        self.captures.get(index).copied()
     }
 
     /// # Safety
@@ -81,6 +110,24 @@ mod tests {
         assert!(function.name().eq_ascii("f"));
         assert_eq!(function.length(), 2);
         assert!(function.source().eq_ascii("src"));
+    }
+
+    #[test]
+    fn a_closure_shares_its_cells_with_the_code_that_created_them() {
+        let cell = new_cell(Value::from_i32(1));
+        let function = Function::closure(
+            count_arguments,
+            JsString::new(""),
+            0,
+            JsString::new(""),
+            vec![cell],
+        );
+
+        let captured = function.capture(0).expect("one capture");
+        unsafe { *captured = Value::from_i32(2) };
+
+        assert_eq!(unsafe { *cell }, Value::from_i32(2));
+        assert_eq!(function.capture(1), None);
     }
 
     #[test]

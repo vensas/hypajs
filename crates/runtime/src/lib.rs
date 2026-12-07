@@ -12,7 +12,7 @@ mod value;
 pub use abi::*;
 pub use convert::{TypeOf, to_boolean, to_number, to_string, type_of};
 pub use error::JsError;
-pub use function::{Code, Function};
+pub use function::{Cell, Code, Function};
 pub use object::{ObjectHeader, ObjectKind};
 pub use ops::{
     add, div, get_property, greater_equal, greater_than, less_equal, less_than, loose_equals, mul,
