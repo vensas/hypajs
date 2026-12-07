@@ -2,16 +2,18 @@ use std::collections::HashMap;
 
 use hypajs_parser::SourceError;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression,
-    BinaryOperator, BindingPattern, CallExpression, Expression, ForStatement, ForStatementInit,
+    Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator,
+    AssignmentTarget, BinaryExpression, BinaryOperator, BindingIdentifier, BindingPattern,
+    CallExpression, Expression, ForStatement, ForStatementInit, FormalParameters, Function,
     IdentifierReference, LabelIdentifier, LogicalOperator, Program, SimpleAssignmentTarget,
     Statement, TemplateLiteral, UnaryExpression, UnaryOperator, UpdateExpression, UpdateOperator,
     VariableDeclaration, VariableDeclarationKind,
 };
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
 
 use crate::hir::{
-    self, BinaryOp, Expr, LogicalOp, Slot, SlotId, SlotKind, Stmt, TargetId, UnaryOp,
+    self, BinaryOp, Expr, FunctionId, LogicalOp, Slot, SlotId, SlotKind, Stmt, TargetId, Tdz,
+    UnaryOp,
 };
 
 // Non-writable properties of the global object: a script cannot rebind them.
@@ -19,15 +21,24 @@ const GLOBAL_CONSTANTS: [&str; 3] = ["undefined", "NaN", "Infinity"];
 
 pub(crate) fn lower_program(program: &Program<'_>) -> Result<hir::Program, Vec<SourceError>> {
     let mut lowerer = Lowerer {
+        source: program.source_text,
+        slots: Vec::new(),
+        initialized: Vec::new(),
         scopes: vec![Scope::new()],
-        ..Lowerer::default()
+        targets: Vec::new(),
+        next_target: 0,
+        errors: Vec::new(),
+        functions: Vec::new(),
+        function: None,
+        outer: Vec::new(),
     };
     lowerer.declare(&program.body);
-    let body = lowerer.statements(&program.body);
+    let body = lowerer.function_body(&program.body);
     if lowerer.errors.is_empty() {
         Ok(hir::Program {
             slots: lowerer.slots,
             body,
+            functions: lowerer.functions,
         })
     } else {
         Err(lowerer.errors)
@@ -45,22 +56,62 @@ struct Target {
     is_loop: bool,
 }
 
-#[derive(Default)]
-struct Lowerer {
+/// The function being lowered.
+struct FunctionFrame {
+    locals: Vec<SlotId>,
+    /// The name of a named function expression and its slot.
+    self_name: Option<(String, SlotId)>,
+}
+
+/// The state of an enclosing function, or of the program, while a function inside it is lowered.
+struct Frame {
+    scopes: Vec<Scope>,
+    targets: Vec<Target>,
+    function: Option<FunctionFrame>,
+}
+
+/// What a name refers to where it is used.
+enum Binding {
+    /// A slot of the function or program being lowered.
+    Local(SlotId),
+    /// A slot of the program's scope, used from a function.
+    Shared(SlotId),
+    /// A variable of an enclosing function or block.
+    Captured,
+    Missing,
+}
+
+/// The body of a function: statements, or the expression of an arrow function.
+enum Body<'b, 'a> {
+    Statements(&'b [Statement<'a>]),
+    Expression(&'b Expression<'a>),
+}
+
+struct Lowerer<'s> {
+    source: &'s str,
     slots: Vec<Slot>,
     initialized: Vec<bool>,
+    /// The scopes of the function or program being lowered.
     scopes: Vec<Scope>,
     targets: Vec<Target>,
     next_target: u32,
     errors: Vec<SourceError>,
+    functions: Vec<hir::Function>,
+    function: Option<FunctionFrame>,
+    /// The enclosing functions, outermost (the program) first.
+    outer: Vec<Frame>,
 }
 
-impl Lowerer {
-    /// Declares the program's names in source order: its top-level declarations and every `var`, which is hoisted
-    /// out of blocks and loops.
+impl Lowerer<'_> {
+    /// Declares the names of a program or function body in source order: its top-level declarations, its function
+    /// declarations and every `var`, which is hoisted out of blocks and loops.
     fn declare(&mut self, statements: &[Statement<'_>]) {
         for statement in statements {
-            if let Statement::VariableDeclaration(declaration) = statement {
+            if let Statement::FunctionDeclaration(function) = statement {
+                if let Some(id) = &function.id {
+                    self.declare_name(&id.name, SlotKind::Var, id.span.start);
+                }
+            } else if let Statement::VariableDeclaration(declaration) = statement {
                 let Some(kind) = slot_kind(declaration.kind) else {
                     continue;
                 };
@@ -78,12 +129,13 @@ impl Lowerer {
     }
 
     fn declare_name(&mut self, name: &str, kind: SlotKind, offset: u32) {
-        if GLOBAL_CONSTANTS.contains(&name) {
+        if self.function.is_none() && GLOBAL_CONSTANTS.contains(&name) {
             self.unsupported(offset, &format!("declaring the global constant `{name}`"));
         }
         match self.scopes[0].get(name) {
             Some(&existing) => {
-                if kind != SlotKind::Var || self.slots[existing.index()].kind != SlotKind::Var {
+                let existing = self.slots[existing.index()].kind;
+                if kind != SlotKind::Var || !matches!(existing, SlotKind::Var | SlotKind::Param) {
                     self.already_declared(name, offset);
                 }
             }
@@ -136,17 +188,53 @@ impl Lowerer {
         self.scopes.push(scope);
     }
 
-    fn lookup(&self, name: &str) -> Option<SlotId> {
-        self.scopes
+    fn find(&self, name: &str) -> Binding {
+        if let Some(slot) = self
+            .scopes
             .iter()
             .rev()
             .find_map(|scope| scope.get(name).copied())
+            .or_else(|| self_slot(self.function.as_ref(), name))
+        {
+            return Binding::Local(slot);
+        }
+        for (depth, frame) in self.outer.iter().enumerate().rev() {
+            for (index, scope) in frame.scopes.iter().enumerate().rev() {
+                if let Some(&slot) = scope.get(name) {
+                    return if depth == 0 && index == 0 {
+                        Binding::Shared(slot)
+                    } else {
+                        Binding::Captured
+                    };
+                }
+            }
+            if self_slot(frame.function.as_ref(), name).is_some() {
+                return Binding::Captured;
+            }
+        }
+        Binding::Missing
+    }
+
+    /// Finds the binding of a name that is read or written, and marks a program slot that a function uses as shared.
+    fn resolve(&mut self, name: &str) -> Binding {
+        let binding = self.find(name);
+        if let Binding::Shared(slot) = binding {
+            self.slots[slot.index()].shared = true;
+        }
+        binding
     }
 
     fn new_slot(&mut self, kind: SlotKind, name: Option<String>) -> SlotId {
         let id = SlotId(u32::try_from(self.slots.len()).expect("fewer than 2^32 slots"));
-        self.slots.push(Slot { kind, name });
+        self.slots.push(Slot {
+            kind,
+            name,
+            shared: false,
+        });
         self.initialized.push(false);
+        if let Some(function) = &mut self.function {
+            function.locals.push(id);
+        }
         id
     }
 
@@ -170,6 +258,31 @@ impl Lowerer {
         let mut body = Vec::new();
         for statement in statements {
             self.statement(statement, &mut body);
+        }
+        body
+    }
+
+    /// Lowers the statements of a program or function body whose names `declare` declared. Its function declarations
+    /// are hoisted: their functions are stored before the first statement runs.
+    fn function_body(&mut self, statements: &[Statement<'_>]) -> Vec<Stmt> {
+        let mut body = Vec::new();
+        for statement in statements {
+            if let Statement::FunctionDeclaration(function) = statement
+                && let Some(id) = &function.id
+                && let Some(&slot) = self.scopes[0].get(id.name.as_str())
+            {
+                let value = self.function(function, &id.name, None);
+                body.push(Stmt::Expr(Expr::Store {
+                    slot,
+                    value: Box::new(value),
+                    tdz: Tdz::Never,
+                }));
+            }
+        }
+        for statement in statements {
+            if !matches!(statement, Statement::FunctionDeclaration(_)) {
+                self.statement(statement, &mut body);
+            }
         }
         body
     }
@@ -247,6 +360,17 @@ impl Lowerer {
                 {
                     body.push(Stmt::Continue(target));
                 }
+            }
+            Statement::ReturnStatement(statement) => {
+                if self.function.is_none() {
+                    self.error(statement.span.start, "Illegal return statement".to_owned());
+                    return;
+                }
+                let value = statement
+                    .argument
+                    .as_ref()
+                    .map_or(Expr::Undefined, |argument| self.expression(argument));
+                body.push(Stmt::Return(value));
             }
             _ => {
                 self.unsupported(statement.span().start, statement_name(statement));
@@ -486,13 +610,16 @@ impl Lowerer {
             let Some(slot) = scope.and_then(|scope| scope.get(name)).copied() else {
                 continue;
             };
-            let value = declarator.init.as_ref().map(|init| self.expression(init));
+            let value = declarator
+                .init
+                .as_ref()
+                .map(|init| self.named_expression(init, name));
             if kind == SlotKind::Var {
                 if let Some(value) = value {
                     body.push(Stmt::Expr(Expr::Store {
                         slot,
                         value: Box::new(value),
-                        tdz_check: false,
+                        tdz: Tdz::Never,
                     }));
                 }
             } else {
@@ -518,11 +645,12 @@ impl Lowerer {
             }
             Expression::TemplateLiteral(template) => self.template(template),
             Expression::StaticMemberExpression(member)
-                if !member.optional && member.property.name == "length" =>
+                if !member.optional
+                    && matches!(member.property.name.as_str(), "length" | "name") =>
             {
                 Expr::Get {
                     object: Box::new(self.expression(&member.object)),
-                    key: Box::new(Expr::String("length".encode_utf16().collect())),
+                    key: Box::new(Expr::String(member.property.name.encode_utf16().collect())),
                 }
             }
             Expression::ComputedMemberExpression(member) if !member.optional => Expr::Get {
@@ -547,6 +675,8 @@ impl Lowerer {
                 consequent: Box::new(self.expression(&conditional.consequent)),
                 alternate: Box::new(self.expression(&conditional.alternate)),
             },
+            Expression::FunctionExpression(function) => self.function_expression(function, ""),
+            Expression::ArrowFunctionExpression(arrow) => self.arrow(arrow, ""),
             Expression::LogicalExpression(logical) => Expr::Logical {
                 op: match logical.operator {
                     LogicalOperator::And => LogicalOp::And,
@@ -558,6 +688,138 @@ impl Lowerer {
             },
             _ => self.unsupported(expression.span().start, expression_name(expression)),
         }
+    }
+
+    /// Lowers the value assigned to `name` in a declaration or an assignment: an anonymous function takes the name.
+    fn named_expression(&mut self, expression: &Expression<'_>, name: &str) -> Expr {
+        match expression.without_parentheses() {
+            Expression::FunctionExpression(function) if function.id.is_none() => {
+                self.function_expression(function, name)
+            }
+            Expression::ArrowFunctionExpression(arrow) => self.arrow(arrow, name),
+            _ => self.expression(expression),
+        }
+    }
+
+    fn function_expression(&mut self, function: &Function<'_>, inferred_name: &str) -> Expr {
+        match &function.id {
+            Some(id) => self.function(function, &id.name, Some(id)),
+            None => self.function(function, inferred_name, None),
+        }
+    }
+
+    fn function(
+        &mut self,
+        function: &Function<'_>,
+        name: &str,
+        self_name: Option<&BindingIdentifier<'_>>,
+    ) -> Expr {
+        if function.generator {
+            return self.unsupported(function.span.start, "a generator function");
+        }
+        if function.r#async {
+            return self.unsupported(function.span.start, "an async function");
+        }
+        let Some(body) = &function.body else {
+            return self.unsupported(function.span.start, "a function without a body");
+        };
+        self.lower_function(
+            name,
+            self_name,
+            &function.params,
+            Body::Statements(&body.statements),
+            function.span,
+        )
+    }
+
+    fn arrow(&mut self, arrow: &ArrowFunctionExpression<'_>, name: &str) -> Expr {
+        if arrow.r#async {
+            return self.unsupported(arrow.span.start, "an async function");
+        }
+        let body = match &arrow.body {
+            ArrowFunctionBody::FunctionBody(body) => Body::Statements(&body.statements),
+            body => match body.as_expression() {
+                Some(expression) => Body::Expression(expression),
+                None => return self.unsupported(arrow.span.start, "this arrow function"),
+            },
+        };
+        self.lower_function(name, None, &arrow.params, body, arrow.span)
+    }
+
+    /// Lowers a function in its own frame: its parameters, `var`s and top-level `let`s are the root scope, and only
+    /// the program's root scope stays visible.
+    fn lower_function(
+        &mut self,
+        name: &str,
+        self_name: Option<&BindingIdentifier<'_>>,
+        params: &FormalParameters<'_>,
+        body: Body<'_, '_>,
+        span: Span,
+    ) -> Expr {
+        self.outer.push(Frame {
+            scopes: std::mem::replace(&mut self.scopes, vec![Scope::new()]),
+            targets: std::mem::take(&mut self.targets),
+            function: self.function.replace(FunctionFrame {
+                locals: Vec::new(),
+                self_name: None,
+            }),
+        });
+        let self_slot = self_name.map(|id| {
+            let slot = self.new_slot(SlotKind::Const, Some(id.name.to_string()));
+            self.initialized[slot.index()] = true;
+            if let Some(function) = &mut self.function {
+                function.self_name = Some((id.name.to_string(), slot));
+            }
+            slot
+        });
+        let mut param_slots = Vec::with_capacity(params.items.len());
+        for param in &params.items {
+            if let Some(initializer) = &param.initializer {
+                self.unsupported(initializer.span().start, "a default parameter value");
+            }
+            let BindingPattern::BindingIdentifier(id) = &param.pattern else {
+                self.unsupported(param.pattern.span().start, "destructuring");
+                continue;
+            };
+            let slot = match self.scopes[0].get(id.name.as_str()) {
+                Some(&slot) => slot,
+                None => {
+                    let slot = self.new_slot(SlotKind::Param, Some(id.name.to_string()));
+                    self.scopes[0].insert(id.name.to_string(), slot);
+                    slot
+                }
+            };
+            param_slots.push(slot);
+        }
+        if let Some(rest) = &params.rest {
+            self.unsupported(rest.span.start, "a rest parameter");
+        }
+        let body = match body {
+            Body::Statements(statements) => {
+                self.declare(statements);
+                self.function_body(statements)
+            }
+            Body::Expression(expression) => vec![Stmt::Return(self.expression(expression))],
+        };
+        let frame = self
+            .outer
+            .pop()
+            .expect("the enclosing frame was pushed above");
+        self.scopes = frame.scopes;
+        self.targets = frame.targets;
+        let function = std::mem::replace(&mut self.function, frame.function)
+            .expect("the function frame was set above");
+        let id =
+            FunctionId(u32::try_from(self.functions.len()).expect("fewer than 2^32 functions"));
+        self.functions.push(hir::Function {
+            name: name.to_owned(),
+            params: param_slots,
+            self_slot,
+            locals: function.locals,
+            body,
+            source: self.source[span.start as usize..span.end as usize].to_owned(),
+        });
+        Expr::Function(id)
     }
 
     /// `` `a${x}b` `` lowers to `"a" + ToString(x) + "b"`; a template starts with its first string, or with its
@@ -596,18 +858,34 @@ impl Lowerer {
 
     fn read(&mut self, identifier: &IdentifierReference<'_>) -> Expr {
         let name = identifier.name.as_str();
-        if let Some(slot) = self.lookup(name) {
-            return Expr::Load {
+        match self.resolve(name) {
+            Binding::Local(slot) => Expr::Load {
                 slot,
-                tdz_check: self.in_tdz(slot),
-            };
+                tdz: self.tdz(slot, false),
+            },
+            Binding::Shared(slot) => Expr::Load {
+                slot,
+                tdz: self.tdz(slot, true),
+            },
+            Binding::Captured => self.captured(identifier),
+            Binding::Missing => match name {
+                "undefined" => Expr::Undefined,
+                "NaN" => Expr::Number(f64::NAN),
+                "Infinity" => Expr::Number(f64::INFINITY),
+                "arguments" if self.function.is_some() => {
+                    self.unsupported(identifier.span.start, "`arguments`")
+                }
+                _ => self.undeclared(identifier),
+            },
         }
-        match name {
-            "undefined" => Expr::Undefined,
-            "NaN" => Expr::Number(f64::NAN),
-            "Infinity" => Expr::Number(f64::INFINITY),
-            _ => self.undeclared(identifier),
-        }
+    }
+
+    fn captured(&mut self, identifier: &IdentifierReference<'_>) -> Expr {
+        let construct = format!(
+            "capturing `{}` from an enclosing function or block",
+            identifier.name
+        );
+        self.unsupported(identifier.span.start, &construct)
     }
 
     fn undeclared(&mut self, identifier: &IdentifierReference<'_>) -> Expr {
@@ -621,11 +899,21 @@ impl Lowerer {
         Expr::Undefined
     }
 
-    fn in_tdz(&self, slot: SlotId) -> bool {
-        matches!(
+    /// A `let` or `const` of the program that a function uses may be accessed before or after its `init` statement
+    /// ran; any other slot is in its temporal dead zone where the lowering has not passed its `init` statement yet.
+    fn tdz(&self, slot: SlotId, shared: bool) -> Tdz {
+        if !matches!(
             self.slots[slot.index()].kind,
             SlotKind::Let | SlotKind::Const
-        ) && !self.initialized[slot.index()]
+        ) {
+            Tdz::Never
+        } else if shared {
+            Tdz::Check
+        } else if self.initialized[slot.index()] {
+            Tdz::Never
+        } else {
+            Tdz::Always
+        }
     }
 
     fn unary(&mut self, unary: &UnaryExpression<'_>) -> Expr {
@@ -700,25 +988,22 @@ impl Lowerer {
                 assignment_target_name(&assignment.left),
             );
         };
-        let Some(slot) = self.writable_slot(target) else {
+        let Some((slot, tdz)) = self.writable_slot(target) else {
             self.expression(&assignment.right);
             return Expr::Undefined;
         };
         let value = match op {
-            None => self.expression(&assignment.right),
+            None => self.named_expression(&assignment.right, &target.name),
             Some(op) => Expr::Binary {
                 op,
-                left: Box::new(Expr::Load {
-                    slot,
-                    tdz_check: self.in_tdz(slot),
-                }),
+                left: Box::new(Expr::Load { slot, tdz }),
                 right: Box::new(self.expression(&assignment.right)),
             },
         };
         Expr::Store {
             slot,
             value: Box::new(value),
-            tdz_check: self.in_tdz(slot),
+            tdz,
         }
     }
 
@@ -726,17 +1011,16 @@ impl Lowerer {
         let SimpleAssignmentTarget::AssignmentTargetIdentifier(target) = &update.argument else {
             return self.unsupported(update.argument.span().start, "property access");
         };
-        let Some(slot) = self.writable_slot(target) else {
+        let Some((slot, tdz)) = self.writable_slot(target) else {
             return Expr::Undefined;
         };
         let op = match update.operator {
             UpdateOperator::Increment => BinaryOp::Add,
             UpdateOperator::Decrement => BinaryOp::Sub,
         };
-        let tdz_check = self.in_tdz(slot);
         let old_value = Expr::Unary {
             op: UnaryOp::ToNumber,
-            operand: Box::new(Expr::Load { slot, tdz_check }),
+            operand: Box::new(Expr::Load { slot, tdz }),
         };
         let store = |value: Expr| Expr::Store {
             slot,
@@ -745,7 +1029,7 @@ impl Lowerer {
                 left: Box::new(value),
                 right: Box::new(Expr::Number(1.0)),
             }),
-            tdz_check,
+            tdz,
         };
         if update.prefix {
             return store(old_value);
@@ -753,24 +1037,32 @@ impl Lowerer {
         let temp = self.new_slot(SlotKind::Temp, None);
         let load_temp = || Expr::Load {
             slot: temp,
-            tdz_check: false,
+            tdz: Tdz::Never,
         };
         Expr::Sequence(vec![
             Expr::Store {
                 slot: temp,
                 value: Box::new(old_value),
-                tdz_check: false,
+                tdz: Tdz::Never,
             },
             store(load_temp()),
             load_temp(),
         ])
     }
 
-    fn writable_slot(&mut self, target: &IdentifierReference<'_>) -> Option<SlotId> {
+    fn writable_slot(&mut self, target: &IdentifierReference<'_>) -> Option<(SlotId, Tdz)> {
         let name = target.name.as_str();
-        let Some(slot) = self.lookup(name) else {
-            self.undeclared(target);
-            return None;
+        let (slot, shared) = match self.resolve(name) {
+            Binding::Local(slot) => (slot, false),
+            Binding::Shared(slot) => (slot, true),
+            Binding::Captured => {
+                self.captured(target);
+                return None;
+            }
+            Binding::Missing => {
+                self.undeclared(target);
+                return None;
+            }
         };
         if self.slots[slot.index()].kind == SlotKind::Const {
             self.error(
@@ -779,27 +1071,55 @@ impl Lowerer {
             );
             return None;
         }
-        Some(slot)
+        Some((slot, self.tdz(slot, shared)))
     }
 
+    /// A call through a property is a method call, which needs `this`; only `console.log(...)` is one.
     fn call(&mut self, call: &CallExpression<'_>) -> Expr {
         if !call.optional && self.is_console_log(&call.callee) {
-            let mut args = Vec::with_capacity(call.arguments.len());
-            for argument in &call.arguments {
-                match argument {
-                    Argument::SpreadElement(spread) => {
-                        args.push(self.unsupported(spread.span.start, "a spread argument"));
-                    }
-                    _ => {
-                        if let Some(expression) = argument.as_expression() {
-                            args.push(self.expression(expression));
-                        }
+            return Expr::ConsoleLog(self.arguments(call));
+        }
+        if call.optional || call.callee.without_parentheses().is_member_expression() {
+            return self.unsupported(call.span.start, "a call other than `console.log(...)`");
+        }
+        let callee = self.expression(&call.callee);
+        Expr::Call {
+            callee: Box::new(callee),
+            arguments: self.arguments(call),
+            text: self.callee_text(&call.callee),
+        }
+    }
+
+    fn arguments(&mut self, call: &CallExpression<'_>) -> Vec<Expr> {
+        let mut args = Vec::with_capacity(call.arguments.len());
+        for argument in &call.arguments {
+            match argument {
+                Argument::SpreadElement(spread) => {
+                    args.push(self.unsupported(spread.span.start, "a spread argument"));
+                }
+                _ => {
+                    if let Some(expression) = argument.as_expression() {
+                        args.push(self.expression(expression));
                     }
                 }
             }
-            return Expr::ConsoleLog(args);
         }
-        self.unsupported(call.span.start, "a call other than `console.log(...)`")
+        args
+    }
+
+    /// How V8 names a callee that is not a function in its TypeError.
+    fn callee_text(&self, callee: &Expression<'_>) -> String {
+        match callee.without_parentheses() {
+            Expression::Identifier(identifier) => identifier.name.to_string(),
+            Expression::NumericLiteral(literal) => {
+                self.source[literal.span.start as usize..literal.span.end as usize].to_owned()
+            }
+            Expression::StringLiteral(literal) => format!("\"{}\"", literal.value.display()),
+            Expression::BooleanLiteral(literal) => literal.value.to_string(),
+            Expression::NullLiteral(_) => "null".to_owned(),
+            Expression::CallExpression(call) => format!("{}(...)", self.callee_text(&call.callee)),
+            _ => "(intermediate value)".to_owned(),
+        }
     }
 
     fn is_console_log(&self, callee: &Expression<'_>) -> bool {
@@ -812,8 +1132,15 @@ impl Lowerer {
                 .object
                 .without_parentheses()
                 .is_specific_id("console")
-            && self.lookup("console").is_none()
+            && matches!(self.find("console"), Binding::Missing)
     }
+}
+
+fn self_slot(function: Option<&FunctionFrame>, name: &str) -> Option<SlotId> {
+    function
+        .and_then(|function| function.self_name.as_ref())
+        .filter(|(self_name, _)| self_name == name)
+        .map(|&(_, slot)| slot)
 }
 
 fn slot_kind(kind: VariableDeclarationKind) -> Option<SlotKind> {
@@ -891,7 +1218,7 @@ fn statement_name(statement: &Statement<'_>) -> &'static str {
         Statement::TryStatement(_) => "a `try` statement",
         Statement::WhileStatement(_) => "a `while` loop",
         Statement::WithStatement(_) => "a `with` statement",
-        Statement::FunctionDeclaration(_) => "a function declaration",
+        Statement::FunctionDeclaration(_) => "a function declaration in a block",
         Statement::ClassDeclaration(_) => "a class declaration",
         Statement::ImportDeclaration(_) => "an `import` declaration",
         Statement::ExportAllDeclaration(_)
@@ -920,12 +1247,10 @@ fn expression_name(expression: &Expression<'_>) -> &'static str {
         Expression::RegExpLiteral(_) => "a regular expression literal",
         Expression::Super(_) => "`super`",
         Expression::ArrayExpression(_) => "an array literal",
-        Expression::ArrowFunctionExpression(_) => "an arrow function",
         Expression::AwaitExpression(_) => "`await`",
         Expression::ChainExpression(_) => "optional chaining",
         Expression::ClassExpression(_) => "a class expression",
         Expression::ConditionalExpression(_) => "the conditional operator `?:`",
-        Expression::FunctionExpression(_) => "a function expression",
         Expression::ImportExpression(_) => "`import()`",
         Expression::NewExpression(_) => "`new`",
         Expression::ObjectExpression(_) => "an object literal",
@@ -954,6 +1279,8 @@ fn expression_name(expression: &Expression<'_>) -> &'static str {
         | Expression::AssignmentExpression(_)
         | Expression::BinaryExpression(_)
         | Expression::CallExpression(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_)
         | Expression::LogicalExpression(_)
         | Expression::ParenthesizedExpression(_)
         | Expression::SequenceExpression(_)
@@ -1231,7 +1558,17 @@ mod tests {
             ("var o; for (var k in o) {}", "a `for`-`in` loop"),
             ("var o; for (var v of o) {}", "a `for`-`of` loop"),
             ("L: for (var v of 1) {}", "a `for`-`of` loop"),
-            ("function f() {}", "a function declaration"),
+            (
+                "if (1) { function f() {} }",
+                "a function declaration in a block",
+            ),
+            ("function* g() {}", "a generator function"),
+            ("async function g() {}", "an async function"),
+            ("(function (a = 1) {});", "a default parameter value"),
+            ("(function (...a) {});", "a rest parameter"),
+            ("((a, [b]) => a);", "destructuring"),
+            ("(function () { arguments; });", "`arguments`"),
+            ("var o; o.f();", "a call other than `console.log(...)`"),
             ("class A {}", "a class declaration"),
             ("throw 1;", "`throw`"),
             ("var t; t`a`;", "a tagged template"),
@@ -1243,7 +1580,7 @@ mod tests {
             ("/a/;", "a regular expression literal"),
             ("[1];", "an array literal"),
             ("({});", "an object literal"),
-            ("() => 1;", "an arrow function"),
+            ("async () => 1;", "an async function"),
             ("2 ** 3;", "the `**` operator"),
             ("1 | 2;", "the `|` operator"),
             ("1 << 2;", "the `<<` operator"),
@@ -1579,6 +1916,167 @@ mod tests {
                 "expr (or (load $0:a) 2)",
                 "expr (nullish (load $0:a) 3)"
             ]
+        );
+    }
+
+    #[test]
+    fn a_function_declaration_is_stored_before_the_first_statement() {
+        assert_eq!(
+            text("f(1);\nfunction f(a) { return a; }"),
+            "slots\n  $0 var f\n  $1 param a\nbody\n  expr (store $0:f (function #0))\n  \
+             expr (call (load $0:f) 1)\nfunction #0 f\n  params $1:a\n  body\n    return (load $1:a)\n"
+        );
+    }
+
+    #[test]
+    fn a_program_slot_that_a_function_uses_is_shared() {
+        assert_eq!(
+            text("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }"),
+            "slots\n  $0 var fib shared\n  $1 param n\nbody\n  expr (store $0:fib (function #0))\n\
+             function #0 fib\n  params $1:n\n  body\n    return (cond (lt (load $1:n) 2) (load $1:n) \
+             (add (call (load $0:fib) (sub (load $1:n) 1)) (call (load $0:fib) (sub (load $1:n) 2))))\n"
+        );
+    }
+
+    #[test]
+    fn a_function_checks_a_program_let_when_it_runs() {
+        assert_eq!(
+            text("function f() { x = 2; return x; }\nlet x = 1;"),
+            "slots\n  $0 var f\n  $1 let x shared\nbody\n  expr (store $0:f (function #0))\n  init $1:x 1\n\
+             function #0 f\n  body\n    expr (store-checked $1:x 2)\n    return (load-checked $1:x)\n"
+        );
+    }
+
+    #[test]
+    fn a_function_checks_its_own_let_like_the_program() {
+        assert_eq!(
+            text("(function () { x; let x; x; });"),
+            "slots\n  $0 let x\nbody\n  expr (function #0)\nfunction #0\n  body\n    expr (load-tdz $0:x)\n    \
+             init $0:x undefined\n    expr (load $0:x)\n"
+        );
+    }
+
+    #[test]
+    fn anonymous_functions_take_the_name_they_are_assigned_to() {
+        assert_eq!(
+            text(
+                "let g = function () {};\nvar h;\nh = (() => 1);\nconst k = function named() { return named; };"
+            ),
+            "slots\n  $0 let g\n  $1 var h\n  $2 const k\n  $3 const named\nbody\n  init $0:g (function #0)\n  \
+             expr (store $1:h (function #1))\n  init $2:k (function #2)\nfunction #0 g\n  body\nfunction #1 h\n  \
+             body\n    return 1\nfunction #2 named\n  self $3:named\n  body\n    return (load $3:named)\n"
+        );
+    }
+
+    #[test]
+    fn a_call_evaluates_the_callee_and_its_arguments() {
+        assert_eq!(
+            body("var f; f(); f(1, 2)(3); (f)(f);"),
+            [
+                "expr (call (load $0:f))",
+                "expr (call (call (load $0:f) 1 2) 3)",
+                "expr (call (load $0:f) (load $0:f))"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_callee_text_names_the_callee_like_v8() {
+        let program = lower("var f; f(); f(1)(); (1)(); 'a'(); null(); (f, f)();").expect("lowers");
+        let texts: Vec<&str> = program
+            .body
+            .iter()
+            .map(|statement| match statement {
+                Stmt::Expr(Expr::Call { text, .. }) => text.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+
+        assert_eq!(
+            texts,
+            ["f", "f(...)", "1", "\"a\"", "null", "(intermediate value)"]
+        );
+    }
+
+    #[test]
+    fn parameters_and_vars_of_a_function_share_its_root_scope() {
+        assert_eq!(
+            text("(function (a, a) { var a; var undefined; });"),
+            "slots\n  $0 param a\n  $1 var undefined\nbody\n  expr (function #0)\nfunction #0\n  \
+             params $0:a $0:a\n  body\n"
+        );
+        assert_eq!(
+            only_error("(function (a) {\n  let a; });").2,
+            "`a` has already been declared"
+        );
+        assert_eq!(
+            only_error("let f;\nfunction f() {}").2,
+            "`f` has already been declared"
+        );
+    }
+
+    #[test]
+    fn an_arrow_function_with_an_expression_body_returns_it() {
+        assert_eq!(
+            text("((x) => x * 2);"),
+            "slots\n  $0 param x\nbody\n  expr (function #0)\nfunction #0\n  params $0:x\n  body\n    \
+             return (mul (load $0:x) 2)\n"
+        );
+    }
+
+    #[test]
+    fn using_a_variable_of_an_enclosing_function_or_block_is_an_error() {
+        for (source, name, line, column) in [
+            ("function f(a) {\n  return () => a;\n}", "a", 2, 16),
+            (
+                "function f() {\n  let b;\n  function g() { b = 1; }\n}",
+                "b",
+                3,
+                18,
+            ),
+            ("{\n  let c;\n  (function () { c; });\n}", "c", 3, 18),
+            ("for (let i = 0; ;) {\n  (() => i);\n}", "i", 2, 10),
+            ("(function h() {\n  return () => h;\n});", "h", 2, 16),
+        ] {
+            assert_eq!(
+                messages(source),
+                [(
+                    line,
+                    column,
+                    format!(
+                        "capturing `{name}` from an enclosing function or block is not supported yet"
+                    )
+                )],
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn jumps_do_not_leave_a_function() {
+        assert_eq!(
+            messages("L: while (1) {\n  (function () { break L; });\n}"),
+            [(2, 24, "Undefined label 'L'".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_return_without_a_value_returns_undefined() {
+        assert_eq!(
+            text("(function () { return; });"),
+            "slots\nbody\n  expr (function #0)\nfunction #0\n  body\n    return undefined\n"
+        );
+    }
+
+    #[test]
+    fn assigning_to_the_name_of_a_function_expression_is_an_error() {
+        assert_eq!(
+            messages("(function g() {\n  g = 1;\n});"),
+            [(
+                2,
+                3,
+                "cannot assign to `g` because it is a constant".to_owned()
+            )]
         );
     }
 }

@@ -4,7 +4,10 @@
 use std::collections::HashMap;
 use std::fmt::{self, Write};
 
-use hypajs_hir::{BinaryOp, Expr, LogicalOp, Program, SlotId, SlotKind, Stmt, TargetId, UnaryOp};
+use hypajs_hir::{
+    BinaryOp, Expr, Function, FunctionId, LogicalOp, Program, SlotId, SlotKind, Stmt, TargetId,
+    Tdz, UnaryOp,
+};
 use hypajs_runtime::{Encoding, HEADER_SIZE, Value};
 
 /// A HIR construct that the code generator cannot translate yet.
@@ -41,13 +44,50 @@ declare zeroext i1 @hypajs_greater_than(i64, i64)
 declare zeroext i1 @hypajs_greater_equal(i64, i64)
 declare void @hypajs_console_log(ptr, i64)
 declare void @hypajs_throw_tdz(ptr, i64) noreturn
+declare i64 @hypajs_new_function(ptr, i64, i64, i64)
+declare i64 @hypajs_call(i64, ptr, i64, ptr, i64)
+declare i64 @hypajs_argument(ptr, i64, i64)
 ";
 
-/// Returns an LLVM module whose `main` function runs the program and returns 0.
+/// Returns an LLVM module whose `main` function runs the program and returns 0. Each HIR function becomes an
+/// internal function `@function.<n>` that takes the function object, a pointer to the arguments and their count.
 pub fn emit_ir(program: &Program) -> Result<String, CodegenError> {
-    let mut emitter = Emitter::new(program);
-    emitter.statements(&program.body)?;
-    Ok(emitter.finish())
+    let mut owned = vec![false; program.slots.len()];
+    for function in &program.functions {
+        for slot in &function.locals {
+            owned[slot.index()] = true;
+        }
+    }
+    let main_slots: Vec<SlotId> = (0..program.slots.len())
+        .filter(|&index| !owned[index] && !program.slots[index].shared)
+        .map(|index| SlotId(index as u32))
+        .collect();
+    let mut main = Emitter::new(program, &main_slots, String::new(), 0);
+    for (index, slot) in program.slots.iter().enumerate() {
+        if slot.shared {
+            let initial = match slot.kind {
+                SlotKind::Let | SlotKind::Const => Value::UNINITIALIZED,
+                _ => Value::UNDEFINED,
+            };
+            let _ = writeln!(
+                main.globals,
+                "@slot.{index} = internal global i64 {}",
+                constant(initial.to_bits())
+            );
+        }
+    }
+    main.statements(&program.body)?;
+    let mut definitions = String::new();
+    for (index, function) in program.functions.iter().enumerate() {
+        let globals = std::mem::take(&mut main.globals);
+        let mut emitter = Emitter::new(program, &function.locals, globals, main.next_global);
+        emitter.prologue(function);
+        emitter.statements(&function.body)?;
+        definitions.push_str(&emitter.finish_function(FunctionId(index as u32)));
+        main.globals = emitter.globals;
+        main.next_global = emitter.next_global;
+    }
+    Ok(main.finish() + &definitions)
 }
 
 /// The bits of the runtime value for a number literal: an int32 where the number is one, otherwise a double.
@@ -83,21 +123,24 @@ struct JumpTarget {
 }
 
 impl<'a> Emitter<'a> {
-    fn new(program: &'a Program) -> Self {
+    /// An emitter for one LLVM function whose frame holds `slots`; `globals` and `next_global` carry the module's
+    /// globals from one function to the next.
+    fn new(program: &'a Program, slots: &[SlotId], globals: String, next_global: usize) -> Self {
         let mut entry = String::new();
         let undefined = Value::UNDEFINED.to_bits() as i64;
-        for index in 0..program.slots.len() {
+        for slot in slots {
+            let index = slot.0;
             let _ = writeln!(entry, "  %slot.{index} = alloca i64");
             let _ = writeln!(entry, "  store i64 {undefined}, ptr %slot.{index}");
         }
         Emitter {
             program,
-            globals: String::new(),
+            globals,
             entry,
             body: String::new(),
             next_register: 0,
             next_block: 0,
-            next_global: 0,
+            next_global,
             current_block: "entry".to_owned(),
             targets: HashMap::new(),
         }
@@ -107,6 +150,32 @@ impl<'a> Emitter<'a> {
         format!(
             "{DECLARATIONS}{globals}\ndefine i32 @main() {{\nentry:\n{entry}{body}  ret i32 0\n}}\n",
             globals = self.globals,
+            entry = self.entry,
+            body = self.body,
+        )
+    }
+
+    /// Stores the arguments in the parameter slots and the function object in the slot of its own name.
+    fn prologue(&mut self, function: &Function) {
+        for (index, param) in function.params.iter().enumerate() {
+            let value = self.register();
+            self.line(format_args!(
+                "{value} = call i64 @hypajs_argument(ptr %arguments, i64 %count, i64 {index})"
+            ));
+            self.store(*param, &value);
+        }
+        if let Some(slot) = function.self_slot {
+            self.store(slot, "%callee");
+        }
+    }
+
+    /// A function without a `return` on its last path returns `undefined`.
+    fn finish_function(&mut self, id: FunctionId) -> String {
+        format!(
+            "\ndefine internal i64 @function.{}(i64 %callee, ptr %arguments, i64 %count) {{\nentry:\n{entry}{body}  \
+             ret i64 {}\n}}\n",
+            id.0,
+            constant(Value::UNDEFINED.to_bits()),
             entry = self.entry,
             body = self.body,
         )
@@ -208,6 +277,12 @@ impl<'a> Emitter<'a> {
                     })?;
                 self.jump(&to);
             }
+            Stmt::Return(value) => {
+                let value = self.expression(value)?;
+                self.line(format_args!("ret i64 {value}"));
+                let dead = self.block_name("dead");
+                self.start_block(&dead);
+            }
         }
         Ok(())
     }
@@ -296,25 +371,28 @@ impl<'a> Emitter<'a> {
             Expr::Null => constant(Value::NULL.to_bits()),
             Expr::Undefined => constant(Value::UNDEFINED.to_bits()),
             Expr::String(units) => self.string(units),
-            Expr::Load { slot, tdz_check } => {
-                if *tdz_check {
+            Expr::Load { slot, tdz } => match tdz {
+                Tdz::Always => {
                     self.throw_tdz(*slot);
-                    return Ok(constant(Value::UNDEFINED.to_bits()));
+                    constant(Value::UNDEFINED.to_bits())
                 }
-                let register = self.register();
-                self.line(format_args!("{register} = load i64, ptr %slot.{}", slot.0));
-                register
-            }
-            Expr::Store {
-                slot,
-                value,
-                tdz_check,
-            } => {
+                Tdz::Check => {
+                    let value = self.load(*slot);
+                    self.check_initialized(*slot, &value);
+                    value
+                }
+                Tdz::Never => self.load(*slot),
+            },
+            Expr::Store { slot, value, tdz } => {
                 let value = self.expression(value)?;
-                if *tdz_check {
-                    self.throw_tdz(*slot);
-                } else {
-                    self.store(*slot, &value);
+                match tdz {
+                    Tdz::Always => self.throw_tdz(*slot),
+                    Tdz::Check => {
+                        let current = self.load(*slot);
+                        self.check_initialized(*slot, &current);
+                        self.store(*slot, &value);
+                    }
+                    Tdz::Never => self.store(*slot, &value),
                 }
                 value
             }
@@ -346,7 +424,70 @@ impl<'a> Emitter<'a> {
                 self.console_log(arguments)?;
                 constant(Value::UNDEFINED.to_bits())
             }
+            Expr::Function(id) => self.function_value(*id),
+            Expr::Call {
+                callee,
+                arguments,
+                text,
+            } => self.call(callee, arguments, text)?,
         })
+    }
+
+    fn function_value(&mut self, id: FunctionId) -> String {
+        let function = self.program.function(id);
+        let name: Vec<u16> = function.name.encode_utf16().collect();
+        let source: Vec<u16> = function.source.encode_utf16().collect();
+        let name = self.string(&name);
+        let source = self.string(&source);
+        let register = self.register();
+        self.line(format_args!(
+            "{register} = call i64 @hypajs_new_function(ptr @function.{}, i64 {name}, i64 {}, i64 {source})",
+            id.0,
+            function.params.len()
+        ));
+        register
+    }
+
+    /// The callee is evaluated before the arguments; the runtime checks that it is a function.
+    fn call(
+        &mut self,
+        callee: &Expr,
+        arguments: &[Expr],
+        text: &str,
+    ) -> Result<String, CodegenError> {
+        let callee = self.expression(callee)?;
+        let array = self.arguments(arguments)?;
+        let text_global = self.bytes(text.as_bytes());
+        let register = self.register();
+        self.line(format_args!(
+            "{register} = call i64 @hypajs_call(i64 {callee}, ptr {array}, i64 {}, ptr {text_global}, i64 {})",
+            arguments.len(),
+            text.len()
+        ));
+        Ok(register)
+    }
+
+    /// Evaluates the arguments in order into an array in the frame; returns its pointer, `null` without arguments.
+    fn arguments(&mut self, arguments: &[Expr]) -> Result<String, CodegenError> {
+        let mut values = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            values.push(self.expression(argument)?);
+        }
+        if values.is_empty() {
+            return Ok("null".to_owned());
+        }
+        let array = format!("%args{}", self.next_register);
+        self.next_register += 1;
+        let count = values.len();
+        let _ = writeln!(self.entry, "  {array} = alloca [{count} x i64]");
+        for (index, value) in values.iter().enumerate() {
+            let element = self.register();
+            self.line(format_args!(
+                "{element} = getelementptr inbounds [{count} x i64], ptr {array}, i64 0, i64 {index}"
+            ));
+            self.line(format_args!("store i64 {value}, ptr {element}"));
+        }
+        Ok(array)
     }
 
     fn conditional(
@@ -428,8 +569,41 @@ impl<'a> Emitter<'a> {
         register
     }
 
+    /// A shared slot is a global; any other slot is in the frame.
+    fn slot_pointer(&self, slot: SlotId) -> String {
+        let sigil = if self.program.slot(slot).shared {
+            '@'
+        } else {
+            '%'
+        };
+        format!("{sigil}slot.{}", slot.0)
+    }
+
+    fn load(&mut self, slot: SlotId) -> String {
+        let register = self.register();
+        let pointer = self.slot_pointer(slot);
+        self.line(format_args!("{register} = load i64, ptr {pointer}"));
+        register
+    }
+
     fn store(&mut self, slot: SlotId, value: &str) {
-        self.line(format_args!("store i64 {value}, ptr %slot.{}", slot.0));
+        let pointer = self.slot_pointer(slot);
+        self.line(format_args!("store i64 {value}, ptr {pointer}"));
+    }
+
+    /// Throws the ReferenceError of the slot when `value`, its content, is the uninitialized marker.
+    fn check_initialized(&mut self, slot: SlotId, value: &str) {
+        let uninitialized = self.register();
+        self.line(format_args!(
+            "{uninitialized} = icmp eq i64 {value}, {}",
+            constant(Value::UNINITIALIZED.to_bits())
+        ));
+        let throw = self.block_name("tdz.throw");
+        let ok = self.block_name("tdz.ok");
+        self.branch_if(&uninitialized, &throw, &ok);
+        self.start_block(&throw);
+        self.call_throw_tdz(slot);
+        self.start_block(&ok);
     }
 
     /// A string literal is a constant global with the runtime's string layout; its value is the global's address
@@ -538,53 +712,44 @@ impl<'a> Emitter<'a> {
     }
 
     fn console_log(&mut self, arguments: &[Expr]) -> Result<(), CodegenError> {
-        let mut values = Vec::with_capacity(arguments.len());
-        for argument in arguments {
-            values.push(self.expression(argument)?);
-        }
-        if values.is_empty() {
-            self.line(format_args!(
-                "call void @hypajs_console_log(ptr null, i64 0)"
-            ));
-            return Ok(());
-        }
-        let array = format!("%args{}", self.next_register);
-        self.next_register += 1;
-        let count = values.len();
-        let _ = writeln!(self.entry, "  {array} = alloca [{count} x i64]");
-        for (index, value) in values.iter().enumerate() {
-            let element = self.register();
-            self.line(format_args!(
-                "{element} = getelementptr inbounds [{count} x i64], ptr {array}, i64 0, i64 {index}"
-            ));
-            self.line(format_args!("store i64 {value}, ptr {element}"));
-        }
+        let array = self.arguments(arguments)?;
         self.line(format_args!(
-            "call void @hypajs_console_log(ptr {array}, i64 {count})"
+            "call void @hypajs_console_log(ptr {array}, i64 {})",
+            arguments.len()
         ));
         Ok(())
     }
 
-    /// Code after the throw never runs, like code after a jump.
-    fn throw_tdz(&mut self, slot: SlotId) {
-        let slot = self.program.slot(slot);
-        debug_assert!(matches!(slot.kind, SlotKind::Let | SlotKind::Const));
-        let name = slot.name.as_deref().unwrap_or_default();
+    /// A constant global with the bytes; returns its name.
+    fn bytes(&mut self, bytes: &[u8]) -> String {
         let global = format!("@name.{}", self.next_global);
         self.next_global += 1;
         let _ = writeln!(
             self.globals,
             "{global} = private unnamed_addr constant [{} x i8] c\"{}\"",
-            name.len(),
-            escape(name.as_bytes())
+            bytes.len(),
+            escape(bytes)
         );
+        global
+    }
+
+    /// Code after the throw never runs, like code after a jump.
+    fn throw_tdz(&mut self, slot: SlotId) {
+        self.call_throw_tdz(slot);
+        let dead = self.block_name("dead");
+        self.start_block(&dead);
+    }
+
+    fn call_throw_tdz(&mut self, slot: SlotId) {
+        let slot = self.program.slot(slot);
+        debug_assert!(matches!(slot.kind, SlotKind::Let | SlotKind::Const));
+        let name = slot.name.as_deref().unwrap_or_default();
+        let global = self.bytes(name.as_bytes());
         self.line(format_args!(
             "call void @hypajs_throw_tdz(ptr {global}, i64 {})",
             name.len()
         ));
         self.line(format_args!("unreachable"));
-        let dead = self.block_name("dead");
-        self.start_block(&dead);
     }
 }
 
@@ -933,5 +1098,157 @@ mod tests {
 
         assert!(ir.contains("br label %block.end.0\ndead."), "{ir}");
         assert!(ir.contains("br label %block.end.0\nblock.end.0:\n"), "{ir}");
+    }
+
+    fn function_ir(ir: &str, index: usize) -> &str {
+        let start = ir
+            .find(&format!("define internal i64 @function.{index}("))
+            .expect("the function is defined");
+        let end = ir[start..].find("\n}\n").expect("the function ends") + start;
+        &ir[start..end]
+    }
+
+    #[test]
+    fn a_function_reads_its_parameters_from_the_arguments() {
+        let ir = ir("function f(a, b) { return b; }");
+        let function = function_ir(&ir, 0);
+
+        assert!(
+            function.starts_with(
+                "define internal i64 @function.0(i64 %callee, ptr %arguments, i64 %count) {\nentry:\n  \
+                 %slot.1 = alloca i64\n"
+            ),
+            "{ir}"
+        );
+        assert!(
+            function.contains(
+                "%r0 = call i64 @hypajs_argument(ptr %arguments, i64 %count, i64 0)\n  \
+                 store i64 %r0, ptr %slot.1\n  \
+                 %r1 = call i64 @hypajs_argument(ptr %arguments, i64 %count, i64 1)\n  \
+                 store i64 %r1, ptr %slot.2\n"
+            ),
+            "{ir}"
+        );
+        assert!(
+            function.contains("%r2 = load i64, ptr %slot.2\n  ret i64 %r2\ndead.0:\n"),
+            "{ir}"
+        );
+        assert!(
+            function.ends_with(&format!("ret i64 {}", Value::UNDEFINED.to_bits() as i64)),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn main_allocates_only_its_own_slots() {
+        let ir = ir("var g; function f(a) { let b; }");
+        let main = &ir[..ir.find("define internal").expect("the function is defined")];
+
+        assert!(main.contains("%slot.0 = alloca i64"), "{ir}");
+        assert!(main.contains("%slot.1 = alloca i64"), "{ir}");
+        assert!(!main.contains("%slot.2"), "{ir}");
+        assert!(!main.contains("%slot.3"), "{ir}");
+    }
+
+    #[test]
+    fn a_function_value_is_made_by_the_runtime_with_its_name_and_source() {
+        let ir = ir("const f = (a) => a;");
+
+        assert!(
+            ir.contains(
+                "@string.0 = private unnamed_addr constant { i32, i8, [3 x i8], [1 x i8] } \
+                 { i32 1, i8 0, [3 x i8] zeroinitializer, [1 x i8] c\"f\" }"
+            ),
+            "{ir}"
+        );
+        assert!(ir.contains("[8 x i8] c\"(a) => a\""), "{ir}");
+        assert!(
+            ir.contains(
+                "%r4 = call i64 @hypajs_new_function(ptr @function.0, i64 %r1, i64 1, i64 %r3)"
+            ),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_call_passes_the_callee_the_arguments_and_the_callee_text() {
+        let ir = ir("var f; f(1, 2); f();");
+        let one = Value::from_i32(1).to_bits() as i64;
+
+        assert!(ir.contains("%args1 = alloca [2 x i64]"), "{ir}");
+        assert!(ir.contains(&format!("store i64 {one}, ptr %r2")), "{ir}");
+        assert!(
+            ir.contains("@name.0 = private unnamed_addr constant [1 x i8] c\"f\""),
+            "{ir}"
+        );
+        assert!(
+            ir.contains(
+                "%r4 = call i64 @hypajs_call(i64 %r0, ptr %args1, i64 2, ptr @name.0, i64 1)"
+            ),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("= call i64 @hypajs_call(i64 %r5, ptr null, i64 0, ptr @name.1, i64 1)"),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_shared_let_is_a_global_that_a_function_checks() {
+        let ir = ir("function f() { return x; }\nlet x = 1;");
+        let uninitialized = Value::UNINITIALIZED.to_bits() as i64;
+        let function = function_ir(&ir, 0);
+
+        assert!(
+            ir.contains(&format!("@slot.1 = internal global i64 {uninitialized}")),
+            "{ir}"
+        );
+        assert!(
+            ir.contains(&format!(
+                "store i64 {}, ptr @slot.1",
+                Value::from_i32(1).to_bits() as i64
+            )),
+            "{ir}"
+        );
+        assert!(
+            function.contains(&format!(
+                "%r0 = load i64, ptr @slot.1\n  %r1 = icmp eq i64 %r0, {uninitialized}\n  \
+                 br i1 %r1, label %tdz.throw.0, label %tdz.ok.1\ntdz.throw.0:\n  \
+                 call void @hypajs_throw_tdz(ptr @name.2, i64 1)\n  unreachable\ntdz.ok.1:\n  ret i64 %r0\n"
+            )),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_shared_var_starts_as_undefined_and_is_not_checked() {
+        let ir = ir("var v; function f() { v = 2; }");
+
+        assert!(
+            ir.contains(&format!(
+                "@slot.0 = internal global i64 {}",
+                Value::UNDEFINED.to_bits() as i64
+            )),
+            "{ir}"
+        );
+        assert!(
+            function_ir(&ir, 0).contains(&format!(
+                "store i64 {}, ptr @slot.0",
+                Value::from_i32(2).to_bits() as i64
+            )),
+            "{ir}"
+        );
+        assert!(!ir.contains("icmp eq"), "{ir}");
+    }
+
+    #[test]
+    fn a_named_function_expression_stores_its_callee_in_its_name() {
+        let ir = ir("(function g() { return g; });");
+
+        assert!(
+            function_ir(&ir, 0)
+                .contains("store i64 %callee, ptr %slot.0\n  %r0 = load i64, ptr %slot.0"),
+            "{ir}"
+        );
     }
 }

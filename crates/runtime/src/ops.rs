@@ -16,8 +16,17 @@ fn double_result(left: Value, right: Value, operation: fn(f64, f64) -> f64) -> V
     Value::from_f64(operation(to_number(left), to_number(right)))
 }
 
+/// ECMAScript ToPrimitive for the objects that exist: a function converts to its source text.
+fn to_primitive(value: Value) -> Value {
+    match value.as_function() {
+        Some(function) => Value::from_string(function.source()),
+        None => value,
+    }
+}
+
 /// A concatenation beyond the maximum string length throws a RangeError.
 pub fn add(left: Value, right: Value) -> Result<Value, JsError> {
+    let (left, right) = (to_primitive(left), to_primitive(right));
     if let Some(sum) = int32_operands(left, right).and_then(|(left, right)| left.checked_add(right))
     {
         return Ok(Value::from_i32(sum));
@@ -98,14 +107,20 @@ pub fn strict_equals(left: Value, right: Value) -> bool {
     }
 }
 
-/// Heap kinds other than strings do not exist yet: two heap pointers are equal when they are the same pointer, and
-/// a heap pointer never equals a value of another kind. Two strings compare their text; any other mix of strings,
-/// numbers and booleans compares the operands' ToNumber.
+/// Two heap pointers are equal when they are the same pointer. A function compared with a string, number or boolean
+/// compares as its source text; any other heap pointer never equals a value of another kind. Two strings compare
+/// their text; any other mix of strings, numbers and booleans compares the operands' ToNumber.
 pub fn loose_equals(left: Value, right: Value) -> bool {
     match (left.kind(), right.kind()) {
         (Kind::Undefined | Kind::Null, Kind::Undefined | Kind::Null) => true,
         (Kind::Undefined | Kind::Null, _) | (_, Kind::Undefined | Kind::Null) => false,
         (Kind::HeapPointer(left), Kind::HeapPointer(right)) => left == right,
+        (Kind::HeapPointer(_), _) if left.as_function().is_some() => {
+            loose_equals(to_primitive(left), right)
+        }
+        (_, Kind::HeapPointer(_)) if right.as_function().is_some() => {
+            loose_equals(left, to_primitive(right))
+        }
         (Kind::HeapPointer(_), _) | (_, Kind::HeapPointer(_)) => false,
         (Kind::String(left), Kind::String(right)) => left.text_eq(right),
         _ => to_number(left) == to_number(right),
@@ -114,6 +129,7 @@ pub fn loose_equals(left: Value, right: Value) -> bool {
 
 /// ECMAScript IsLessThan: code units for two strings, otherwise numbers. `None` stands for undefined (NaN).
 fn compare(left: Value, right: Value) -> Option<Ordering> {
+    let (left, right) = (to_primitive(left), to_primitive(right));
     match (left.kind(), right.kind()) {
         (Kind::String(left), Kind::String(right)) => Some(left.compare(right)),
         _ => to_number(left).partial_cmp(&to_number(right)),
@@ -139,8 +155,8 @@ pub fn greater_equal(left: Value, right: Value) -> bool {
     )
 }
 
-/// Reads `object[key]`. Strings have `length` and their code units at integer indices; every other property of a
-/// string, number or boolean reads as `undefined`, because the prototypes do not exist yet.
+/// Reads `object[key]`. Strings have `length` and their code units at integer indices, functions have `length` and
+/// `name`; every other property reads as `undefined`, because the prototypes do not exist yet.
 pub fn get_property(object: Value, key: Value) -> Result<Value, JsError> {
     match object.kind() {
         Kind::Undefined | Kind::Null => Err(JsError::TypeError(format!(
@@ -149,6 +165,17 @@ pub fn get_property(object: Value, key: Value) -> Result<Value, JsError> {
             to_string(key).to_string_lossy()
         ))),
         Kind::String(string) => Ok(string_property(string, key)),
+        Kind::HeapPointer(_) => {
+            Ok(object
+                .as_function()
+                .map_or(Value::UNDEFINED, |function| match key.as_string() {
+                    Some(key) if key.eq_ascii("length") => {
+                        Value::from_i32(i32::try_from(function.length()).unwrap_or(i32::MAX))
+                    }
+                    Some(key) if key.eq_ascii("name") => Value::from_string(function.name()),
+                    _ => Value::UNDEFINED,
+                }))
+        }
         _ => Ok(Value::UNDEFINED),
     }
 }
@@ -191,7 +218,8 @@ fn array_index(key: JsString) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ptr::NonNull;
+    use crate::function::Function;
+    use crate::object::{ObjectHeader, ObjectKind};
 
     const NAN: f64 = f64::NAN;
     const INFINITY: f64 = f64::INFINITY;
@@ -204,8 +232,16 @@ mod tests {
         Value::from_f64(value)
     }
 
-    fn heap_value(target: &mut u8) -> Value {
-        Value::from_heap_ptr(NonNull::from(target)).unwrap()
+    fn heap_value() -> Value {
+        Value::from_object(Box::leak(Box::new(ObjectHeader::new(ObjectKind::Object))))
+    }
+
+    unsafe extern "C" fn no_code(_: Value, _: *const Value, _: usize) -> Value {
+        Value::UNDEFINED
+    }
+
+    fn function(name: &str, length: usize, source: &str) -> Value {
+        Function::new(no_code, JsString::new(name), length, JsString::new(source)).as_value()
     }
 
     fn string(text: &str) -> Value {
@@ -483,8 +519,7 @@ mod tests {
 
     #[test]
     fn heap_pointers_compare_by_identity() {
-        let (mut first, mut second) = (0_u8, 0_u8);
-        let (first, second) = (heap_value(&mut first), heap_value(&mut second));
+        let (first, second) = (heap_value(), heap_value());
 
         for equals in [strict_equals, loose_equals] {
             assert!(equals(first, first));
@@ -637,6 +672,47 @@ mod tests {
             Err(JsError::TypeError(
                 "Cannot read properties of null (reading '0')".to_owned()
             ))
+        );
+    }
+
+    #[test]
+    fn functions_add_as_their_source_text_and_compare_by_identity() {
+        let first = function("f", 0, "function f() {}");
+        let second = function("f", 0, "function f() {}");
+
+        assert_eq!(
+            add(first, int(1)).as_string().unwrap().to_string_lossy(),
+            "function f() {}1"
+        );
+        assert!(strict_equals(first, first));
+        assert!(!strict_equals(first, second));
+        assert!(!loose_equals(first, second));
+    }
+
+    #[test]
+    fn a_function_compares_with_a_primitive_as_its_source_text() {
+        let value = function("f", 0, "function f() {}");
+
+        assert!(loose_equals(value, string("function f() {}")));
+        assert!(loose_equals(string("function f() {}"), value));
+        assert!(!loose_equals(value, string("f")));
+        assert!(!strict_equals(value, string("function f() {}")));
+        assert!(less_than(value, string("z")));
+        assert!(!less_than(value, int(1)));
+    }
+
+    #[test]
+    fn a_function_has_length_and_name_properties() {
+        let value = function("add", 2, "function add(a, b) {}");
+
+        assert_eq!(get_property(value, string("length")), Ok(int(2)));
+        let name = get_property(value, string("name")).unwrap();
+        assert!(name.as_string().unwrap().eq_ascii("add"));
+        assert_eq!(get_property(value, string("other")), Ok(Value::UNDEFINED));
+        assert_eq!(get_property(value, int(0)), Ok(Value::UNDEFINED));
+        assert_eq!(
+            get_property(heap_value(), string("length")),
+            Ok(Value::UNDEFINED)
         );
     }
 }

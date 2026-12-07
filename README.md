@@ -3,9 +3,9 @@
 An ahead-of-time compiler that turns JavaScript and TypeScript into native binaries, built for low memory use and
 high execution speed.
 
-Status: `hypajs build` compiles a small subset of JavaScript to a native executable: number, boolean, string, `null`
-and `undefined` values, variables, operators and `console.log`. `hypajs check` parses a JavaScript file and reports
-errors, and `hypajs dump-hir` prints the high-level intermediate representation (HIR). See
+Status: `hypajs build` compiles a small subset of JavaScript to a native executable: number, boolean, string, `null` and
+`undefined` values, variables, operators, control flow, functions and `console.log`. `hypajs check` parses a JavaScript
+file and reports errors, and `hypajs dump-hir` prints the high-level intermediate representation (HIR). See
 [docs/design.md](docs/design.md).
 
 ## Build and test
@@ -57,11 +57,16 @@ file are printed like those of `check`, and the command exits 1. The executable 
 same file. A `let` or `const` read or written before its declaration prints
 `Uncaught ReferenceError: Cannot access 'a' before initialization` on stderr and exits 1. Reading a property of
 `undefined` or `null` and building a string longer than 536870888 code units end the same way with a TypeError or a
-RangeError.
+RangeError. Calling a value that is not a function prints `Uncaught TypeError: x is not a function` and exits 1.
+Deep recursion overflows the native stack and crashes instead of throwing a RangeError.
 
 `build` supports everything in the HIR (see below). A string is stored with one byte per code unit when all its units
 fit Latin-1, and with two bytes per UTF-16 code unit otherwise. String memory is never freed yet. `console.log`
-follows Node's format specifiers (`%s %d %i %f %j %o %O %c %%`) in a first string argument.
+follows Node's format specifiers (`%s %d %i %f %j %o %O %c %%`) in a first string argument; `%o` and `%O` print a
+function like `console.log` does, without its properties.
+
+A function is a heap object. `console.log` prints it as `[Function: name]`, converting it to a string gives its
+source text, and `length` and `name` read its parameter count and name. Function memory is never freed yet.
 
 ## Check a file
 
@@ -113,16 +118,27 @@ Statements inside a block, an `if` or a loop are indented below it. `while`, `do
 its `init` runs each time the block is entered, so each loop iteration has a fresh variable. `?:` prints as
 `(cond ...)`, and `&&`, `||` and `??` as `(and ...)`, `(or ...)` and `(nullish ...)`.
 
-The HIR covers number, boolean, string, `null` and `undefined` literals, template literals without a tag, `var`,
-`let` and `const` with block scoping, `if`/`else`, `while`, `do`-`while`, `for`, `break` and `continue` with and
-without labels, labeled statements, block statements, the conditional operator, `&&`, `||`, `??`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `++`, `--`, the unary operators `-`,
-`+`, `!`, `typeof` and `void`, the operators `+ - * / %`, `== != === !== < <= > >=`, the comma operator, reading
-`.length` and `[key]`, and calls to `console.log`. A string's `length` and indices count UTF-16 code units; every
-other property of a string, number or boolean reads as `undefined`, and other property names after `.` are errors.
-Assigning to a `const`, declaring a `let` or `const` name twice in one scope or also with `var`, and declaring
-`undefined`, `NaN` or `Infinity` with `var` or at the top level are errors. An assignment to a `const` is an error
-even where it never runs, such as in an `if` branch that is not taken, while Node throws a TypeError only when it
-runs. Every other construct is an error that names it.
+Each function prints after the body as `function #n name` with its `params` and its own `body`; `(function #n)`
+creates a function object and `(call f args...)` calls it. Function declarations are stored before the first
+statement of their program or function body, so they can be called before their declaration. A slot marked
+`shared` is a program variable that a function uses. A function can't know whether a shared `let` or `const` is
+initialized yet, so it checks when it runs: `load-checked` and `store-checked`.
+
+The HIR covers number, boolean, string, `null` and `undefined` literals, template literals without a tag, `var`, `let`
+and `const` with block scoping, `if`/`else`, `while`, `do`-`while`, `for`, `break` and `continue` with and without
+labels, labeled statements, block statements, the conditional operator, `&&`, `||`, `??`, `=`, `+=`, `-=`, `*=`, `/=`,
+`%=`, `++`, `--`, the unary operators `-`, `+`, `!`, `typeof` and `void`, the operators `+ - * / %`,
+`== != === !== < <= > >=`, the comma operator, reading `.length`, `.name` and `[key]`, function declarations, function
+expressions, arrow functions, `return`, calls to functions and calls to `console.log`. A call with fewer arguments
+than parameters passes `undefined` for the rest; extra arguments are evaluated and ignored. A function can use its own parameters and variables
+and the variables of the program's top level; using a variable of an enclosing function or block is an error until
+closures exist. Function declarations inside a block, method calls, `this`, `arguments`, default and rest parameters,
+generators and async functions are errors. A string's `length` and indices count UTF-16 code units, and a function's
+`length` and `name` are its parameter count and name; every other property of a string, number, boolean or function
+reads as `undefined`, and other property names after `.` are errors. Assigning to a `const`, declaring a `let` or
+`const` name twice in one scope or also with `var`, and declaring `undefined`, `NaN` or `Infinity` with `var` or at the
+top level are errors. An assignment to a `const` is an error even where it never runs, such as in an `if` branch that is
+not taken, while Node throws a TypeError only when it runs. Every other construct is an error that names it.
 
 ## Layout
 

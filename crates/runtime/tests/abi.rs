@@ -1,9 +1,9 @@
 use hypajs_runtime::{
-    JsString, TypeOf, Value, hypajs_add, hypajs_console_log, hypajs_div, hypajs_get_property,
-    hypajs_greater_equal, hypajs_greater_than, hypajs_less_equal, hypajs_less_than,
-    hypajs_loose_equals, hypajs_mul, hypajs_neg, hypajs_rem, hypajs_strict_equals, hypajs_sub,
-    hypajs_to_boolean, hypajs_to_number, hypajs_to_number_value, hypajs_to_string, hypajs_typeof,
-    hypajs_typeof_value,
+    JsString, TypeOf, Value, hypajs_add, hypajs_argument, hypajs_call, hypajs_console_log,
+    hypajs_div, hypajs_get_property, hypajs_greater_equal, hypajs_greater_than, hypajs_less_equal,
+    hypajs_less_than, hypajs_loose_equals, hypajs_mul, hypajs_neg, hypajs_new_function, hypajs_rem,
+    hypajs_strict_equals, hypajs_sub, hypajs_to_boolean, hypajs_to_number, hypajs_to_number_value,
+    hypajs_to_string, hypajs_typeof, hypajs_typeof_value,
 };
 
 type Unary<Output> = extern "C" fn(Value) -> Output;
@@ -145,4 +145,59 @@ fn console_log_prints_string_values() {
     let values = [string("%s!"), string("\u{e9}")];
 
     unsafe { hypajs_console_log(values.as_ptr(), values.len()) };
+}
+
+unsafe extern "C" fn second_argument(
+    callee: Value,
+    arguments: *const Value,
+    count: usize,
+) -> Value {
+    assert_eq!(hypajs_typeof(callee), TypeOf::Function);
+    if count < 2 {
+        return Value::UNDEFINED;
+    }
+    unsafe { *arguments.add(1) }
+}
+
+#[test]
+fn a_function_made_through_the_c_abi_is_called_with_its_arguments() {
+    let new_function: extern "C" fn(_, Value, usize, Value) -> Value = hypajs_new_function;
+    let function = new_function(
+        second_argument,
+        string("f"),
+        2,
+        string("function f(a, b) {}"),
+    );
+    let arguments = [int(1), int(2), int(3)];
+    let text = "f";
+
+    let call = |count: usize| unsafe {
+        hypajs_call(
+            function,
+            arguments.as_ptr(),
+            count,
+            text.as_ptr(),
+            text.len(),
+        )
+    };
+
+    assert_eq!(call(3), int(2));
+    assert_eq!(call(1), Value::UNDEFINED);
+    assert_text(hypajs_typeof_value(function), "function");
+    assert_eq!(get_length(function), int(2));
+}
+
+fn get_length(value: Value) -> Value {
+    hypajs_get_property(value, string("length"))
+}
+
+#[test]
+fn an_argument_beyond_the_count_is_undefined() {
+    let arguments = [int(1), int(2)];
+
+    unsafe {
+        assert_eq!(hypajs_argument(arguments.as_ptr(), 2, 1), int(2));
+        assert_eq!(hypajs_argument(arguments.as_ptr(), 2, 2), Value::UNDEFINED);
+        assert_eq!(hypajs_argument(std::ptr::null(), 0, 0), Value::UNDEFINED);
+    }
 }

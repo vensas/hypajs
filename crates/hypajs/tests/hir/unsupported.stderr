@@ -1,9 +1,9 @@
 unsupported.js:1:9: error: a BigInt literal is not supported yet
 unsupported.js:2:1: error: a `switch` statement is not supported yet
-unsupported.js:3:1: error: a function declaration is not supported yet
+unsupported.js:3:1: error: a generator function is not supported yet
 unsupported.js:4:21: error: the `**` operator is not supported yet
 unsupported.js:4:29: error: an array literal is not supported yet
 unsupported.js:4:34: error: a call other than `console.log(...)` is not supported yet
-unsupported.js:4:39: error: `Math` is not supported yet: it is not declared in this file
+unsupported.js:4:41: error: `Math` is not supported yet: it is not declared in this file
 unsupported.js:5:1: error: a `for`-`in` loop is not supported yet
 unsupported.js:6:1: error: the `??=` operator is not supported yet

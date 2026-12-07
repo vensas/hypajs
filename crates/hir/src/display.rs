@@ -1,6 +1,6 @@
 use std::fmt::{self, Display, Formatter};
 
-use crate::hir::{BinaryOp, Expr, LogicalOp, Program, SlotId, SlotKind, Stmt, UnaryOp};
+use crate::hir::{BinaryOp, Expr, LogicalOp, Program, SlotId, SlotKind, Stmt, Tdz, UnaryOp};
 
 impl Display for Program {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -10,16 +10,40 @@ impl Display for Program {
                 SlotKind::Var => "var",
                 SlotKind::Let => "let",
                 SlotKind::Const => "const",
+                SlotKind::Param => "param",
                 SlotKind::Temp => "temp",
             };
             write!(f, "  ${index} {kind}")?;
             if let Some(name) = &slot.name {
                 write!(f, " {name}")?;
             }
+            if slot.shared {
+                write!(f, " shared")?;
+            }
             writeln!(f)?;
         }
         writeln!(f, "body")?;
-        self.write_statements(f, &self.body, 1)
+        self.write_statements(f, &self.body, 1)?;
+        for (index, function) in self.functions.iter().enumerate() {
+            write!(f, "function #{index}")?;
+            if !function.name.is_empty() {
+                write!(f, " {}", function.name)?;
+            }
+            writeln!(f)?;
+            if !function.params.is_empty() {
+                write!(f, "  params")?;
+                for param in &function.params {
+                    write!(f, " {}", self.slot_ref(*param))?;
+                }
+                writeln!(f)?;
+            }
+            if let Some(slot) = function.self_slot {
+                writeln!(f, "  self {}", self.slot_ref(slot))?;
+            }
+            writeln!(f, "  body")?;
+            self.write_statements(f, &function.body, 2)?;
+        }
+        Ok(())
     }
 }
 
@@ -84,6 +108,7 @@ impl Program {
             }
             Stmt::Break(target) => writeln!(f, "{indent}break #{}", target.0),
             Stmt::Continue(target) => writeln!(f, "{indent}continue #{}", target.0),
+            Stmt::Return(value) => writeln!(f, "{indent}return {}", self.expr(value)),
         }
     }
 
@@ -133,16 +158,11 @@ impl Display for ExprText<'_> {
             Expr::Null => f.write_str("null"),
             Expr::Undefined => f.write_str("undefined"),
             Expr::String(units) => write_string(f, units),
-            Expr::Load { slot, tdz_check } => {
-                let op = if *tdz_check { "load-tdz" } else { "load" };
-                write!(f, "({op} {})", program.slot_ref(*slot))
+            Expr::Load { slot, tdz } => {
+                write!(f, "(load{} {})", tdz_suffix(*tdz), program.slot_ref(*slot))
             }
-            Expr::Store {
-                slot,
-                value,
-                tdz_check,
-            } => {
-                let op = if *tdz_check { "store-tdz" } else { "store" };
+            Expr::Store { slot, value, tdz } => {
+                let op = format!("store{}", tdz_suffix(*tdz));
                 write!(
                     f,
                     "({op} {} {})",
@@ -183,7 +203,25 @@ impl Display for ExprText<'_> {
             ),
             Expr::Sequence(exprs) => write_list(f, program, "sequence", exprs),
             Expr::ConsoleLog(args) => write_list(f, program, "console.log", args),
+            Expr::Function(id) => write!(f, "(function #{})", id.0),
+            Expr::Call {
+                callee, arguments, ..
+            } => {
+                write!(f, "(call {}", program.expr(callee))?;
+                for argument in arguments {
+                    write!(f, " {}", program.expr(argument))?;
+                }
+                f.write_str(")")
+            }
         }
+    }
+}
+
+fn tdz_suffix(tdz: Tdz) -> &'static str {
+    match tdz {
+        Tdz::Never => "",
+        Tdz::Always => "-tdz",
+        Tdz::Check => "-checked",
     }
 }
 
@@ -261,7 +299,11 @@ mod tests {
     use crate::hir::TargetId;
 
     fn program(slots: Vec<Slot>, body: Vec<Stmt>) -> Program {
-        Program { slots, body }
+        Program {
+            slots,
+            body,
+            functions: Vec::new(),
+        }
     }
 
     #[test]
@@ -276,10 +318,12 @@ mod tests {
                 Slot {
                     kind: SlotKind::Let,
                     name: Some("a".to_owned()),
+                    shared: false,
                 },
                 Slot {
                     kind: SlotKind::Temp,
                     name: None,
+                    shared: false,
                 },
             ],
             vec![
@@ -291,9 +335,9 @@ mod tests {
                     slot: SlotId(1),
                     value: Box::new(Expr::Load {
                         slot: SlotId(0),
-                        tdz_check: true,
+                        tdz: Tdz::Always,
                     }),
-                    tdz_check: false,
+                    tdz: Tdz::Never,
                 }),
             ],
         )

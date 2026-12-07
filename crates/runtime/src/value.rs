@@ -1,5 +1,7 @@
 use std::ptr::NonNull;
 
+use crate::function::Function;
+use crate::object::ObjectHeader;
 use crate::string::JsString;
 
 const CANONICAL_NAN: u64 = 0x7FF8_0000_0000_0000;
@@ -41,6 +43,9 @@ impl Value {
     pub const NULL: Value = Value(TAG_NULL << TAG_SHIFT);
     pub const TRUE: Value = Value(TAG_BOOLEAN << TAG_SHIFT | 1);
     pub const FALSE: Value = Value(TAG_BOOLEAN << TAG_SHIFT);
+    /// The content of a `let` or `const` that compiled code checks at run time, before its declaration ran. No
+    /// JavaScript value has these bits; they read as `undefined`.
+    pub const UNINITIALIZED: Value = Value(TAG_UNDEFINED << TAG_SHIFT | 1);
 
     pub const fn from_bool(value: bool) -> Value {
         if value { Value::TRUE } else { Value::FALSE }
@@ -59,7 +64,12 @@ impl Value {
     }
 
     /// Returns `None` when the address does not fit the 48-bit payload.
-    pub fn from_heap_ptr(pointer: NonNull<u8>) -> Option<Value> {
+    ///
+    /// # Safety
+    ///
+    /// `pointer` points to an [`ObjectHeader`] that lives for the rest of the program: the operations on values
+    /// read it.
+    pub unsafe fn from_heap_ptr(pointer: NonNull<u8>) -> Option<Value> {
         let address = pointer.as_ptr().expose_provenance() as u64;
         (address <= PAYLOAD_MASK).then_some(Value(TAG_HEAP << TAG_SHIFT | address))
     }
@@ -78,6 +88,14 @@ impl Value {
         Value(Value::STRING_TAG | address)
     }
 
+    /// Panics when the address does not fit the 48-bit payload; heap addresses do on Linux and macOS.
+    pub fn from_object(object: &'static ObjectHeader) -> Value {
+        unsafe { Value::from_heap_ptr(object.as_ptr()) }
+            .unwrap_or_else(|| panic!("object address {:p} beyond 48 bits", object.as_ptr()))
+    }
+
+    /// Bits with the heap or string tag must come from a value of that kind: the operations on values read the
+    /// object or string the payload points to.
     pub const fn from_bits(bits: u64) -> Value {
         Value(bits)
     }
@@ -145,6 +163,17 @@ impl Value {
             _ => None,
         }
     }
+
+    /// The header of a heap value. Only values made by [`Value::from_object`] or by `from_heap_ptr` as its safety
+    /// section requires are heap values.
+    pub fn as_object(self) -> Option<&'static ObjectHeader> {
+        self.as_heap_ptr()
+            .map(|pointer| unsafe { pointer.cast::<ObjectHeader>().as_ref() })
+    }
+
+    pub fn as_function(self) -> Option<&'static Function> {
+        self.as_object().and_then(ObjectHeader::as_function)
+    }
 }
 
 #[cfg(test)]
@@ -186,7 +215,8 @@ mod tests {
 
         let mut target = 7_u8;
         let pointer = NonNull::from(&mut target);
-        let value = Value::from_heap_ptr(pointer).expect("stack address fits 48 bits");
+        // SAFETY: the value is only decoded, never read as an object.
+        let value = unsafe { Value::from_heap_ptr(pointer) }.expect("stack address fits 48 bits");
         assert_eq!(value.as_heap_ptr(), Some(pointer));
         assert_eq!(unsafe { *value.as_heap_ptr().unwrap().as_ptr() }, 7);
     }
@@ -268,19 +298,39 @@ mod tests {
         assert_eq!(value.to_bits() >> TAG_SHIFT, TAG_STRING);
         assert_eq!(value.as_string(), Some(string));
         assert_eq!(value.as_heap_ptr(), None);
+        // SAFETY: the value is only decoded, never read as an object.
         assert_eq!(
-            Value::from_heap_ptr(string.as_ptr()).unwrap().as_string(),
+            unsafe { Value::from_heap_ptr(string.as_ptr()) }
+                .unwrap()
+                .as_string(),
             None
         );
     }
 
     #[test]
+    fn the_uninitialized_marker_is_no_other_value() {
+        assert_eq!(Value::UNINITIALIZED.kind(), Kind::Undefined);
+        assert_ne!(Value::UNINITIALIZED, Value::UNDEFINED);
+    }
+
+    #[test]
+    fn an_object_round_trips_through_its_header() {
+        static OBJECT: ObjectHeader = ObjectHeader::new(crate::object::ObjectKind::Object);
+        let value = Value::from_object(&OBJECT);
+
+        assert!(std::ptr::eq(value.as_object().unwrap(), &OBJECT));
+        assert!(value.as_function().is_none());
+        assert!(Value::NULL.as_object().is_none());
+    }
+
+    #[test]
     fn heap_pointer_beyond_48_bits_is_refused() {
         let beyond = NonNull::new(std::ptr::without_provenance_mut::<u8>(1 << 48)).unwrap();
-        assert_eq!(Value::from_heap_ptr(beyond), None);
+        // SAFETY: the values are only decoded, never read as objects.
+        assert_eq!(unsafe { Value::from_heap_ptr(beyond) }, None);
 
         let largest = NonNull::new(std::ptr::without_provenance_mut::<u8>((1 << 48) - 1)).unwrap();
-        let value = Value::from_heap_ptr(largest).unwrap();
+        let value = unsafe { Value::from_heap_ptr(largest) }.unwrap();
         assert_eq!(value.to_bits(), 0xFFFD_FFFF_FFFF_FFFF);
         assert_eq!(value.as_heap_ptr(), Some(largest));
     }

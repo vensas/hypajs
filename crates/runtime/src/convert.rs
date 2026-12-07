@@ -11,6 +11,7 @@ static OBJECT: StaticString<6> = StaticString::new(b"object");
 static BOOLEAN: StaticString<7> = StaticString::new(b"boolean");
 static NUMBER: StaticString<6> = StaticString::new(b"number");
 static STRING: StaticString<6> = StaticString::new(b"string");
+static FUNCTION: StaticString<8> = StaticString::new(b"function");
 
 /// The result of `typeof`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +22,7 @@ pub enum TypeOf {
     Boolean = 2,
     Number = 3,
     String = 4,
+    Function = 5,
 }
 
 impl TypeOf {
@@ -31,6 +33,7 @@ impl TypeOf {
             TypeOf::Boolean => "boolean",
             TypeOf::Number => "number",
             TypeOf::String => "string",
+            TypeOf::Function => "function",
         }
     }
 
@@ -41,11 +44,12 @@ impl TypeOf {
             TypeOf::Boolean => BOOLEAN.get(),
             TypeOf::Number => NUMBER.get(),
             TypeOf::String => STRING.get(),
+            TypeOf::Function => FUNCTION.get(),
         }
     }
 }
 
-/// ECMAScript ToNumber. Heap kinds other than strings do not exist yet, so a heap pointer converts to NaN.
+/// ECMAScript ToNumber. A heap object converts to NaN: the text of a function or `[object Object]` is no number.
 pub fn to_number(value: Value) -> f64 {
     match value.kind() {
         Kind::String(string) => string_to_number(&string.to_string_lossy()),
@@ -69,7 +73,7 @@ pub fn to_boolean(value: Value) -> bool {
     }
 }
 
-/// ECMAScript ToString. A heap pointer other than a string is an opaque object and converts as a plain object
+/// ECMAScript ToString. A function converts to its source text; any other heap object converts as a plain object
 /// does.
 pub fn to_string(value: Value) -> JsString {
     match value.kind() {
@@ -80,14 +84,18 @@ pub fn to_string(value: Value) -> JsString {
         Kind::Boolean(false) => FALSE.get(),
         Kind::Int32(number) => JsString::new(&number.to_string()),
         Kind::Double(number) => JsString::new(&number_to_string(number)),
-        Kind::HeapPointer(_) => JsString::new("[object Object]"),
+        Kind::HeapPointer(_) => match value.as_function() {
+            Some(function) => function.source(),
+            None => JsString::new("[object Object]"),
+        },
     }
 }
 
-/// ECMAScript `typeof`. Heap kinds other than strings do not exist yet, so a heap pointer is an object.
+/// ECMAScript `typeof`.
 pub fn type_of(value: Value) -> TypeOf {
     match value.kind() {
         Kind::Undefined => TypeOf::Undefined,
+        Kind::HeapPointer(_) if value.as_function().is_some() => TypeOf::Function,
         Kind::Null | Kind::HeapPointer(_) => TypeOf::Object,
         Kind::Boolean(_) => TypeOf::Boolean,
         Kind::Int32(_) | Kind::Double(_) => TypeOf::Number,
@@ -98,10 +106,25 @@ pub fn type_of(value: Value) -> TypeOf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ptr::NonNull;
+    use crate::function::Function;
+    use crate::object::{ObjectHeader, ObjectKind};
 
-    fn heap_value(target: &mut u8) -> Value {
-        Value::from_heap_ptr(NonNull::from(target)).unwrap()
+    fn heap_value() -> Value {
+        Value::from_object(Box::leak(Box::new(ObjectHeader::new(ObjectKind::Object))))
+    }
+
+    unsafe extern "C" fn no_code(_: Value, _: *const Value, _: usize) -> Value {
+        Value::UNDEFINED
+    }
+
+    fn function_value() -> Value {
+        Function::new(
+            no_code,
+            JsString::new("f"),
+            0,
+            JsString::new("function f() {}"),
+        )
+        .as_value()
     }
 
     #[test]
@@ -195,6 +218,7 @@ mod tests {
             TypeOf::Boolean,
             TypeOf::Number,
             TypeOf::String,
+            TypeOf::Function,
         ] {
             assert!(kind.as_js_string().eq_ascii(kind.as_str()));
         }
@@ -202,12 +226,21 @@ mod tests {
 
     #[test]
     fn heap_pointer_converts_as_an_opaque_object() {
-        let mut target = 0_u8;
-        let value = heap_value(&mut target);
+        let value = heap_value();
 
         assert!(to_number(value).is_nan());
         assert!(to_boolean(value));
         assert_eq!(type_of(value), TypeOf::Object);
         assert_to_string(value, "[object Object]");
+    }
+
+    #[test]
+    fn a_function_is_a_function_that_converts_to_its_source() {
+        let value = function_value();
+
+        assert!(to_number(value).is_nan());
+        assert!(to_boolean(value));
+        assert_eq!(type_of(value), TypeOf::Function);
+        assert_to_string(value, "function f() {}");
     }
 }

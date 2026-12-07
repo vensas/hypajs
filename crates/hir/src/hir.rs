@@ -2,12 +2,43 @@
 pub struct Program {
     pub slots: Vec<Slot>,
     pub body: Vec<Stmt>,
+    pub functions: Vec<Function>,
 }
 
 impl Program {
     pub fn slot(&self, id: SlotId) -> &Slot {
         &self.slots[id.index()]
     }
+
+    pub fn function(&self, id: FunctionId) -> &Function {
+        &self.functions[id.index()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FunctionId(pub u32);
+
+impl FunctionId {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// A function declaration, function expression or arrow function. Its slots belong to its own frame; it reads and
+/// writes no slot of another function, only its own and shared program slots.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Function {
+    /// Empty for an anonymous function.
+    pub name: String,
+    /// The slot of each parameter, in order. A parameter beyond the arguments of a call is `undefined`.
+    pub params: Vec<SlotId>,
+    /// The name of a named function expression, bound to the function itself.
+    pub self_slot: Option<SlotId>,
+    /// Every slot of the function's frame, parameters and `self_slot` included.
+    pub locals: Vec<SlotId>,
+    pub body: Vec<Stmt>,
+    /// The source text, which ToString of the function returns.
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -23,6 +54,8 @@ impl SlotId {
 pub struct Slot {
     pub kind: SlotKind,
     pub name: Option<String>,
+    /// A slot of the program that a function uses. It outlives the frame of `main`.
+    pub shared: bool,
 }
 
 /// `var` slots start as `undefined`; `let` and `const` slots start uninitialized until their `init` statement runs.
@@ -31,7 +64,19 @@ pub enum SlotKind {
     Var,
     Let,
     Const,
+    Param,
     Temp,
+}
+
+/// Whether an access to a `let` or `const` slot is before its `init` statement, which throws a ReferenceError.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tdz {
+    /// The access is after the `init` statement.
+    Never,
+    /// The access is before the `init` statement.
+    Always,
+    /// A function accesses a shared slot: whether the `init` statement ran is known only when the access runs.
+    Check,
 }
 
 /// A statement that `break` or `continue` can jump to: a loop, or a labeled block.
@@ -66,6 +111,8 @@ pub enum Stmt {
     },
     Break(TargetId),
     Continue(TargetId),
+    /// Ends the function with the value; only in a function body.
+    Return(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,17 +123,17 @@ pub enum Expr {
     Undefined,
     /// The UTF-16 code units of a string; lone surrogates are kept.
     String(Vec<u16>),
-    /// With `tdz_check`, reading the slot before its `init` statement throws a ReferenceError.
+    /// Reading the slot before its `init` statement throws a ReferenceError.
     Load {
         slot: SlotId,
-        tdz_check: bool,
+        tdz: Tdz,
     },
-    /// With `tdz_check`, writing the slot before its `init` statement throws a ReferenceError. The value of the
-    /// expression is the stored value.
+    /// Writing the slot before its `init` statement throws a ReferenceError. The value of the expression is the
+    /// stored value.
     Store {
         slot: SlotId,
         value: Box<Expr>,
-        tdz_check: bool,
+        tdz: Tdz,
     },
     Unary {
         op: UnaryOp,
@@ -117,6 +164,15 @@ pub enum Expr {
     /// Evaluates every expression in order; the value is the last one's.
     Sequence(Vec<Expr>),
     ConsoleLog(Vec<Expr>),
+    /// A new function object for the function.
+    Function(FunctionId),
+    /// Evaluates the callee, then the arguments, and calls the callee. A callee that is not a function throws a
+    /// TypeError that names it with `text`.
+    Call {
+        callee: Box<Expr>,
+        arguments: Vec<Expr>,
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

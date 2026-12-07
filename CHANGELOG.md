@@ -32,5 +32,10 @@
   labeled statements, block statements, the conditional operator and the short-circuiting `&&`, `||` and `??`, which
   return an operand. `let` and `const` are block scoped, a `let` in a loop body is fresh in every iteration, and `var`
   is hoisted out of blocks and loops. `switch`, `for`-`in`, `for`-`of` and `&&=`, `||=`, `??=` stay compile errors.
+- Add functions: function declarations, which are hoisted, function expressions, arrow functions, `return` and calls,
+  including recursion. Functions are heap objects; missing arguments are `undefined`, extra arguments are ignored,
+  `typeof` gives `function` and calling a value that is not a function is an uncaught TypeError. A function can use
+  the program's top-level variables; using a variable of an enclosing function or block is a build error until
+  closures exist. Heap values in the runtime now point at an object header that names their kind.
 - CI checks pull requests on Linux only and checks pushes to `main` and manual runs on Linux and macOS. Each
   check times out after 30 minutes.
