@@ -125,3 +125,7 @@ errors. Every other construct is an error that names it.
 | `crates/mir` | Typed SSA intermediate representation |
 | `crates/codegen` | Native code generation |
 | `crates/runtime` | Runtime library linked into compiled binaries |
+
+## License
+
+hypajs is licensed under the [MIT License](LICENSE).

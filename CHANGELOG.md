@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- License the project under the MIT License.
 - Add the Cargo workspace with the crates `parser`, `hir`, `mir`, `codegen`, `runtime` and `hypajs`, pinned to
   Rust 1.100.0.
 - Add the `hypajs` command with `--version` and `--help`.
