@@ -223,6 +223,9 @@ impl Display for ExprText<'_> {
                         Property::Init { key, value } => {
                             write!(f, " ({} {})", program.expr(key), program.expr(value))?;
                         }
+                        Property::NamedInit { key, value } => {
+                            write!(f, " (named {} {})", program.expr(key), program.expr(value))?;
+                        }
                         Property::Proto(value) => {
                             write!(f, " (__proto__ {})", program.expr(value))?
                         }

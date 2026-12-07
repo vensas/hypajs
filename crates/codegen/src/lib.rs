@@ -43,6 +43,7 @@ declare zeroext i1 @hypajs_delete_property(i64, i64)
 declare zeroext i1 @hypajs_has_property(i64, i64)
 declare i64 @hypajs_new_object()
 declare void @hypajs_define_property(i64, i64, i64)
+declare void @hypajs_define_named_property(i64, i64, i64)
 declare void @hypajs_init_prototype(i64, i64)
 declare i64 @hypajs_object_prototype()
 declare zeroext i1 @hypajs_to_boolean(i64)
@@ -526,6 +527,11 @@ impl<'a> Emitter<'a> {
                     let key = self.expression(key)?;
                     let value = self.expression(value)?;
                     self.call_void("hypajs_define_property", &[&object, &key, &value]);
+                }
+                Property::NamedInit { key, value } => {
+                    let key = self.expression(key)?;
+                    let value = self.expression(value)?;
+                    self.call_void("hypajs_define_named_property", &[&object, &key, &value]);
                 }
                 Property::Proto(value) => {
                     let value = self.expression(value)?;

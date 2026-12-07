@@ -219,6 +219,8 @@ pub enum Property {
     /// `key: value`, a shorthand `key` or a computed `[key]: value`: evaluates the key, then the value, and gives the
     /// object the own property.
     Init { key: Expr, value: Expr },
+    /// `[key]: value` whose value is an anonymous function or arrow: the function is named after the key.
+    NamedInit { key: Expr, value: Expr },
     /// `__proto__: value`: an object or `null` becomes the prototype; any other value is ignored.
     Proto(Expr),
 }

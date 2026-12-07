@@ -19,7 +19,7 @@ pub struct Function {
     header: ObjectHeader,
     data: ObjectData,
     code: Code,
-    name: JsString,
+    name: std::cell::Cell<JsString>,
     source: JsString,
     length: usize,
     captures: &'static [Cell],
@@ -51,7 +51,7 @@ impl Function {
             header: ObjectHeader::new(ObjectKind::Function),
             data: ObjectData::new(Some(function_prototype())),
             code,
-            name,
+            name: std::cell::Cell::new(name),
             source,
             length,
             captures: Box::leak(captures.into_boxed_slice()),
@@ -77,7 +77,7 @@ impl Function {
                 i32::try_from(self.length).unwrap_or(i32::MAX),
             ))
         } else if key.eq_ascii("name") {
-            Some(Value::from_string(self.name))
+            Some(Value::from_string(self.name.get()))
         } else {
             None
         }
@@ -85,7 +85,12 @@ impl Function {
 
     /// The name `console.log` prints; empty for an anonymous function.
     pub fn name(&self) -> JsString {
-        self.name
+        self.name.get()
+    }
+
+    /// Names an anonymous function after the computed key it is stored under, as `{ [key]: () => {} }` does.
+    pub(crate) fn set_name(&self, name: JsString) {
+        self.name.set(name);
     }
 
     /// The number of declared parameters, the function's `length`.

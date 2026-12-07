@@ -178,7 +178,7 @@ impl Inspector {
         let mut base = Vec::new();
         let open = match object.as_function() {
             Some(function) => {
-                base = function_base(function);
+                base = function_base(function, constructor.as_deref());
                 if entries.is_empty() {
                     return base;
                 }
@@ -293,16 +293,25 @@ fn is_identifier(key: JsString) -> bool {
         && units.all(|unit| is_start(unit) || (unit < 0x80 && (unit as u8).is_ascii_digit()))
 }
 
-fn function_base(function: &Function) -> Vec<u16> {
-    if function.name().is_empty() {
-        return utf16("[Function (anonymous)]");
+/// `[Function: name]`, marked when the prototype is `null` and followed by the constructor name when the chain does
+/// not reach `Function.prototype`, as Node prints it.
+fn function_base(function: &Function, constructor: Option<&[u16]>) -> Vec<u16> {
+    let mut base = utf16("[Function");
+    if constructor.is_none() {
+        base.extend(utf16(" (null prototype)"));
     }
-    [
-        utf16("[Function: "),
-        function.name().code_units().collect(),
-        utf16("]"),
-    ]
-    .concat()
+    if function.name().is_empty() {
+        base.extend(utf16(" (anonymous)]"));
+    } else {
+        base.extend(utf16(": "));
+        base.extend(function.name().code_units());
+        base.push(u16::from(b']'));
+    }
+    if let Some(name) = constructor.filter(|&name| name != utf16("Function").as_slice()) {
+        base.push(u16::from(b' '));
+        base.extend_from_slice(name);
+    }
+    base
 }
 
 /// The name of the constructor `util.inspect` shows in front of an object: `Object` or `Function` when the
@@ -956,6 +965,17 @@ mod tests {
         let prototype_is_function = object(&[]);
         set(prototype_is_function, "__proto__", named);
         assert_eq!(inspect(prototype_is_function), "Function {}");
+    }
+
+    #[test]
+    fn a_function_shows_a_prototype_other_than_function_prototype() {
+        let orphan = function("g", "function g() {}");
+        set(orphan, "__proto__", Value::NULL);
+        let anonymous = function("", "() => 1");
+        set(anonymous, "__proto__", object(&[]));
+
+        assert_eq!(inspect(orphan), "[Function (null prototype): g]");
+        assert_eq!(inspect(anonymous), "[Function (anonymous)] Object");
     }
 
     #[test]

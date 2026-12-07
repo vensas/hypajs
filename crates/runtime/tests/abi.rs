@@ -1,11 +1,12 @@
 use hypajs_runtime::{
     JsString, TypeOf, Value, hypajs_add, hypajs_argument, hypajs_call, hypajs_capture,
-    hypajs_console_log, hypajs_define_property, hypajs_delete_property, hypajs_div,
-    hypajs_get_property, hypajs_greater_equal, hypajs_greater_than, hypajs_has_property,
-    hypajs_init_prototype, hypajs_less_equal, hypajs_less_than, hypajs_loose_equals, hypajs_mul,
-    hypajs_neg, hypajs_new_cell, hypajs_new_function, hypajs_new_object, hypajs_object_prototype,
-    hypajs_rem, hypajs_set_property, hypajs_strict_equals, hypajs_sub, hypajs_to_boolean,
-    hypajs_to_number, hypajs_to_number_value, hypajs_to_string, hypajs_typeof, hypajs_typeof_value,
+    hypajs_console_log, hypajs_define_named_property, hypajs_define_property,
+    hypajs_delete_property, hypajs_div, hypajs_get_property, hypajs_greater_equal,
+    hypajs_greater_than, hypajs_has_property, hypajs_init_prototype, hypajs_less_equal,
+    hypajs_less_than, hypajs_loose_equals, hypajs_mul, hypajs_neg, hypajs_new_cell,
+    hypajs_new_function, hypajs_new_object, hypajs_object_prototype, hypajs_rem,
+    hypajs_set_property, hypajs_strict_equals, hypajs_sub, hypajs_to_boolean, hypajs_to_number,
+    hypajs_to_number_value, hypajs_to_string, hypajs_typeof, hypajs_typeof_value,
 };
 
 type Unary<Output> = extern "C" fn(Value) -> Output;
@@ -218,6 +219,25 @@ fn a_closure_reads_and_writes_the_cell_it_was_made_with() {
     assert_eq!(call(), int(1));
     unsafe { *cell = int(2) };
     assert_eq!(call(), int(2));
+}
+
+#[test]
+fn a_function_defined_under_a_computed_key_takes_the_key_as_its_name() {
+    let function = unsafe {
+        hypajs_new_function(
+            read_first_capture,
+            string(""),
+            0,
+            string("() => 3"),
+            std::ptr::null(),
+            0,
+        )
+    };
+    let object = hypajs_new_object();
+    hypajs_define_named_property(object, int(7), function);
+
+    assert_eq!(hypajs_get_property(object, string("7")), function);
+    assert_text(hypajs_get_property(function, string("name")), "7");
 }
 
 fn get_length(value: Value) -> Value {

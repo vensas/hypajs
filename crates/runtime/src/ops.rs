@@ -172,12 +172,13 @@ pub fn get_property(object: Value, key: Value) -> Result<Value, JsError> {
 }
 
 /// A property of a number or boolean, or one a string does not have itself, from the properties `Object.prototype`
-/// holds.
+/// holds. There are no `Number.prototype`, `String.prototype` or `Boolean.prototype` yet, so `__proto__` is
+/// `Object.prototype`.
 fn inherited_property(key: PropertyKey) -> Value {
-    if key.string().eq_ascii("__proto__") {
-        return Value::UNDEFINED;
-    }
     let prototype = object_prototype();
+    if key.string().eq_ascii("__proto__") {
+        return prototype.as_value();
+    }
     prototype.get(key, prototype.as_value())
 }
 
@@ -840,7 +841,7 @@ mod tests {
         assert_eq!(get_property(heap_value(), key), Ok(int(7)));
         assert_eq!(
             get_property(int(1), string("__proto__")),
-            Ok(Value::UNDEFINED)
+            Ok(object_prototype().as_value())
         );
         object_prototype().delete(PropertyKey::from_value(key));
     }

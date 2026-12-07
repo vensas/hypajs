@@ -46,7 +46,8 @@
   computed key, `in` and `Object.prototype`. The runtime keeps an object's properties in an insertion-ordered
   dictionary with array-index keys first, follows the prototype chain, and gives functions properties too.
   `console.log` prints objects like Node, also with `%s`, `%j`, `%o` and `%O`. Writing or deleting a property of
-  `undefined` or `null` and `in` on a primitive throw an uncaught TypeError. An object converts to a primitive as
-  `[object Object]`, and `Object.prototype` has no built-in methods yet.
+  `undefined` or `null` and `in` on a primitive throw an uncaught TypeError. An anonymous function under a computed
+  key is named after the key, and a second `__proto__: value` in a literal is an error. An object converts to a
+  primitive as `[object Object]`, and `Object.prototype` has no built-in methods yet.
 - CI checks pull requests on Linux only and checks pushes to `main` and manual runs on Linux and macOS. Each
   check times out after 30 minutes.

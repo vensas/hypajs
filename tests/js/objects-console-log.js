@@ -34,3 +34,11 @@ console.log("%j %j %j", { a: 1, f: named, u: undefined, n: NaN, s: "q\"" }, {}, 
 console.log("%o", { a: { b: { c: { d: {} } } } });
 console.log("%c%s", "css", { x: 1 }, { y: 2 });
 console.log({ __proto__: { inherited: 1 } }, { __proto__: { __proto__: null } }, { __proto__: named });
+const k = "k";
+const computed = { [k]: () => 3, ["m" + 1]: function () {}, [2]: function named2() {}, [k + "v"]: 1 };
+console.log(computed, computed.k.name, computed.m1.name);
+const orphanFunction = function g() {};
+orphanFunction.__proto__ = null;
+const objectFunction = () => 1;
+objectFunction.__proto__ = { tag: 1 };
+console.log(orphanFunction, objectFunction, { f: orphanFunction });

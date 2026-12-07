@@ -761,6 +761,7 @@ impl Lowerer<'_> {
     /// prototype; a shorthand or computed `__proto__` is an ordinary property.
     fn object_literal(&mut self, object: &ObjectExpression<'_>) -> Expr {
         let mut properties = Vec::with_capacity(object.properties.len());
+        let mut has_proto = false;
         for property in &object.properties {
             let property = match property {
                 ObjectPropertyKind::ObjectProperty(property) => property,
@@ -780,6 +781,13 @@ impl Lowerer<'_> {
             };
             let name = property.key.literal_name();
             if !property.shorthand && property.key.is_specific_literal_name("__proto__") {
+                if has_proto {
+                    self.error(
+                        property.span.start,
+                        "Duplicate __proto__ fields are not allowed in object literals".to_string(),
+                    );
+                }
+                has_proto = true;
                 properties.push(Property::Proto(self.expression(&property.value)));
                 continue;
             }
@@ -795,6 +803,11 @@ impl Lowerer<'_> {
                 None => match property.key.as_expression() {
                     Some(key) => {
                         let key = self.expression(key);
+                        if is_anonymous_function(&property.value) {
+                            let value = self.named_expression(&property.value, "");
+                            properties.push(Property::NamedInit { key, value });
+                            continue;
+                        }
                         (key, self.expression(&property.value))
                     }
                     None => {
@@ -1422,6 +1435,15 @@ impl Lowerer<'_> {
 
 fn property_name(name: &str) -> Expr {
     Expr::String(name.encode_utf16().collect())
+}
+
+/// An expression that `named_expression` would name: an arrow or a function expression without its own name.
+fn is_anonymous_function(expression: &Expression<'_>) -> bool {
+    match expression.without_parentheses() {
+        Expression::FunctionExpression(function) => function.id.is_none(),
+        Expression::ArrowFunctionExpression(_) => true,
+        _ => false,
+    }
 }
 
 fn self_slot(function: Option<&FunctionFrame>, name: &str) -> Option<SlotId> {
@@ -2451,6 +2473,28 @@ mod tests {
             .collect();
 
         assert_eq!(names, ["f", "g h", "2", ""]);
+    }
+
+    #[test]
+    fn an_anonymous_function_under_a_computed_key_is_named_at_run_time() {
+        assert_eq!(
+            body("var k; ({ [k]: () => 1, ['m']: function g() {}, [k]: 2 });")[0],
+            r#"expr (object (named (load $0:k) (function #0)) ("m" (function #1)) ((load $0:k) 2))"#
+        );
+    }
+
+    #[test]
+    fn a_second_proto_entry_in_an_object_literal_is_an_error() {
+        assert_eq!(
+            messages(
+                "var __proto__; ({ __proto__: null, ['__proto__']: 1, __proto__, '__proto__': null });"
+            ),
+            [(
+                1,
+                65,
+                "Duplicate __proto__ fields are not allowed in object literals".to_string()
+            )]
+        );
     }
 
     #[test]

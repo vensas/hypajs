@@ -5,8 +5,7 @@ high execution speed.
 
 Status: `hypajs build` compiles a small subset of JavaScript to a native executable: number, boolean, string, `null` and
 `undefined` values, variables, operators, control flow, functions, objects and `console.log`. `hypajs check` parses a
-JavaScript
-file and reports errors, and `hypajs dump-hir` prints the high-level intermediate representation (HIR). See
+JavaScript file and reports errors, and `hypajs dump-hir` prints the high-level intermediate representation (HIR). See
 [docs/design.md](docs/design.md).
 
 ## Build and test
@@ -58,8 +57,9 @@ file are printed like those of `check`, and the command exits 1. The executable 
 same file. A `let` or `const` read or written before its declaration prints
 `Uncaught ReferenceError: Cannot access 'a' before initialization` on stderr and exits 1. Reading, writing or
 deleting a property of `undefined` or `null`, `in` with a right operand that is no object, a cyclic `__proto__` and
-building a string longer than 536870888 code units end the same way with a TypeError or a RangeError. Calling a value that is not a function prints `Uncaught TypeError: x is not a function` and exits 1.
-Deep recursion overflows the native stack and crashes instead of throwing a RangeError.
+building a string longer than 536870888 code units end the same way with a TypeError or a RangeError. Calling a value
+that is not a function prints `Uncaught TypeError: x is not a function` and exits 1. Deep recursion overflows the
+native stack and crashes instead of throwing a RangeError.
 
 `build` supports everything in the HIR (see below). A string is stored with one byte per code unit when all its units
 fit Latin-1, and with two bytes per UTF-16 code unit otherwise. String memory is never freed yet. `console.log`
@@ -73,14 +73,17 @@ An object has a prototype and its own properties in a dictionary that keeps thei
 (`0` to `4294967294`) come first and ascending, all other keys in the order they were added. A property read that
 misses an object continues along its prototype chain and ends as `undefined`. Object literals get `Object.prototype`
 as their prototype, or the value of `__proto__: value` when it is an object or `null`, and `__proto__` reads and
-writes the prototype as in Node. Functions have properties too and inherit from an empty `Function.prototype`. Writing
-a property of a string, number or boolean has no effect, as in sloppy mode. `console.log` prints objects like Node:
-two levels deep, on one line when they fit into 80 columns, and with `<ref *1>` and `[Circular *1]` for an object that
-contains itself. Object memory is never freed yet.
+writes the prototype of an object as in Node. Functions have properties too and inherit from an empty
+`Function.prototype`. Writing a property of a string, number or boolean has no effect, as in sloppy mode.
+`console.log` prints objects like Node: two levels deep, on one line when they fit into 80 columns, and with `<ref *1>`
+and `[Circular *1]` for an object that contains itself. Object memory is never freed yet.
 
 Objects still differ from Node in a few places. `Object.prototype` has none of its built-in methods yet, so
 `'toString' in {}` is `false`. An object converts to a primitive as `[object Object]`: its own `valueOf` and
-`toString` are not called. A function has no `prototype` property, and its `length` and `name` can't be deleted.
+`toString` are not called, and an object whose prototype chain does not reach `Object.prototype` converts the same
+way where Node throws a TypeError. Strings, numbers and booleans have no prototypes of their own yet, so their
+`__proto__` is `Object.prototype`, and `Function.prototype` prints as `{}`. A function has no `prototype` property,
+and its `length` and `name` can't be deleted.
 
 ## Check a file
 
@@ -132,7 +135,8 @@ Statements inside a block, an `if` or a loop are indented below it. `while`, `do
 its `init` runs each time the block is entered, so each loop iteration has a fresh variable. `?:` prints as
 `(cond ...)`, and `&&`, `||` and `??` as `(and ...)`, `(or ...)` and `(nullish ...)`.
 
-`(object ("a" 1) (__proto__ p))` makes an object from a literal, with one entry per property in source order.
+`(object ("a" 1) (__proto__ p))` makes an object from a literal, with one entry per property in source order;
+`(named k f)` is an entry whose anonymous function is named after its computed key when the object is made.
 `(get o k)`, `(set o k v)` and `(delete o k)` read, write and delete a property, `(in k o)` is the `in` operator and
 `object-prototype` is `Object.prototype`. A compound assignment or update of a property stores the object and the key
 in `temp` slots, so each is evaluated once.
@@ -157,17 +161,18 @@ labels, labeled statements, block statements, the conditional operator, `&&`, `|
 `%=`, `++`, `--`, the unary operators `-`, `+`, `!`, `typeof` and `void`, the operators `+ - * / %`,
 `== != === !== < <= > >=`, `in`, the comma operator, object literals with `key: value`, shorthand, string, number and
 computed keys and `__proto__: value`, reading, assigning, updating and deleting properties with `.name` and `[key]`,
-`Object.prototype`, function declarations, function expressions, arrow functions, `return`, calls to functions and calls
-to `console.log`. A call with fewer arguments
-than parameters passes `undefined` for the rest; extra arguments are evaluated and ignored. A function can use the
-variables of every enclosing function and block, and of the program's top level. Function declarations inside a block, method calls, `this`, `arguments`, default and rest parameters,
-generators and async functions are errors, and so are methods, getters, setters and spread in object literals, `delete`
-of a variable and any other use of `Object`. A string's `length` and indices count UTF-16 code units, and a function's
-`length` and `name` are its parameter count and name; every other property of a string, number or boolean comes from
-`Object.prototype`. Assigning to a `const`, declaring a `let` or
-`const` name twice in one scope or also with `var`, and declaring `undefined`, `NaN` or `Infinity` with `var` or at the
-top level are errors. An assignment to a `const` is an error even where it never runs, such as in an `if` branch that is
-not taken, while Node throws a TypeError only when it runs. Every other construct is an error that names it.
+`Object.prototype`, function declarations, function expressions, arrow functions, `return`, calls to functions and
+calls to `console.log`. A call with fewer arguments than parameters passes `undefined` for the rest; extra arguments
+are evaluated and ignored. A function can use the variables of every enclosing function and block, and of the
+program's top level. Function declarations inside a block, method calls, `this`, `arguments`, default and rest
+parameters, generators and async functions are errors, and so are methods, getters, setters, spread and a second
+`__proto__: value` in object literals, `delete` of a variable and any other use of `Object`. An anonymous function or
+arrow stored under a computed key takes the key as its name. A string's `length` and indices count UTF-16 code units,
+and a function's `length` and `name` are its parameter count and name; every other property of a string, number or
+boolean comes from `Object.prototype`. Assigning to a `const`, declaring a `let` or `const` name twice in one scope or
+also with `var`, and declaring `undefined`, `NaN` or `Infinity` with `var` or at the top level are errors. An
+assignment to a `const` is an error even where it never runs, such as in an `if` branch that is not taken, while Node
+throws a TypeError only when it runs. Every other construct is an error that names it.
 
 ## Layout
 

@@ -81,6 +81,20 @@ pub extern "C" fn hypajs_define_property(object: Value, key: Value, value: Value
         .define(PropertyKey::from_value(key), value);
 }
 
+/// `[key]: function` in an object literal, where the value is an anonymous function or arrow: the function takes the
+/// key as its name before it becomes the own property.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_define_named_property(object: Value, key: Value, value: Value) {
+    let key = PropertyKey::from_value(key);
+    if let Some(function) = value.as_function() {
+        function.set_name(key.string());
+    }
+    object
+        .as_object()
+        .expect("compiled code defines properties only on the object of a literal")
+        .define(key, value);
+}
+
 /// `__proto__: prototype` in an object literal: an object or `null` becomes the prototype of `object`, which the
 /// literal has just made; any other value is ignored.
 #[unsafe(no_mangle)]
