@@ -1,6 +1,6 @@
 //! Heap objects. Every heap value points at an [`ObjectHeader`] that names the kind of object behind it. Every kind
-//! has a prototype and a property dictionary ([`ObjectData`]). Objects are never freed: the collector does not exist
-//! yet.
+//! has a prototype and a property dictionary ([`ObjectData`]). An array also has elements, which its index keys and
+//! `length` read and write. Objects are never freed: the collector does not exist yet.
 //!
 //! `Object.prototype` holds no built-in methods yet, only the `__proto__` accessor, which the property operations
 //! handle by name.
@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ptr::NonNull;
 
+use crate::array::{Array, ArrayIterator};
 use crate::convert::to_string;
 use crate::error::JsError;
 use crate::function::Function;
@@ -22,6 +23,9 @@ pub enum ObjectKind {
     /// An ordinary object without call behaviour.
     Object = 0,
     Function = 1,
+    Array = 2,
+    /// The iterator a `for`-`of` loop keeps internally; programs never see it.
+    Iterator = 3,
 }
 
 /// The start of every heap object. The rest of the object is reached through `&ObjectHeader` and changes, so the
@@ -34,7 +38,8 @@ pub struct ObjectHeader {
 }
 
 impl ObjectHeader {
-    /// The header of a heap object; only [`Object`] and [`Function`] put one in front of their data.
+    /// The header of a heap object; only [`Object`], [`Function`], [`Array`] and [`ArrayIterator`] put one in front
+    /// of their data.
     pub(crate) const fn new(kind: ObjectKind) -> ObjectHeader {
         ObjectHeader {
             kind,
@@ -58,10 +63,22 @@ impl ObjectHeader {
         (self.kind == ObjectKind::Object).then(|| unsafe { self.as_ptr().cast().as_ref() })
     }
 
+    pub fn as_array(&'static self) -> Option<&'static Array> {
+        (self.kind == ObjectKind::Array).then(|| unsafe { self.as_ptr().cast().as_ref() })
+    }
+
+    pub(crate) fn as_iterator(&'static self) -> Option<&'static ArrayIterator> {
+        (self.kind == ObjectKind::Iterator).then(|| unsafe { self.as_ptr().cast().as_ref() })
+    }
+
     pub(crate) fn data(&'static self) -> &'static ObjectData {
         match self.kind {
             ObjectKind::Object => &unsafe { self.as_ptr().cast::<Object>().as_ref() }.data,
             ObjectKind::Function => unsafe { self.as_ptr().cast::<Function>().as_ref() }.data(),
+            ObjectKind::Array => unsafe { self.as_ptr().cast::<Array>().as_ref() }.data(),
+            ObjectKind::Iterator => {
+                unsafe { self.as_ptr().cast::<ArrayIterator>().as_ref() }.data()
+            }
         }
     }
 
@@ -75,9 +92,23 @@ impl ObjectHeader {
     }
 
     /// The own enumerable properties, keys that are array indices first and ascending, then the others in the order
-    /// they were added. A function's `length` and `name` are not enumerable and not listed.
+    /// they were added. A function's `length` and `name` and an array's `length` are not enumerable and not listed.
     pub fn own_properties(&'static self) -> Vec<(PropertyKey, Value)> {
-        self.data().properties.borrow().ordered()
+        let properties = self.data().properties.borrow().ordered();
+        match self.as_array() {
+            Some(array) => array
+                .elements()
+                .into_iter()
+                .map(|(index, value)| (PropertyKey::from_index(index), value))
+                .chain(properties)
+                .collect(),
+            None => properties,
+        }
+    }
+
+    /// The own enumerable properties whose keys are no array indices, in the order they were added.
+    pub fn own_named_properties(&'static self) -> Vec<(PropertyKey, Value)> {
+        self.data().properties.borrow().named()
     }
 
     fn own_property(&'static self, key: PropertyKey) -> Option<Value> {
@@ -85,6 +116,14 @@ impl ObjectHeader {
             && let Some(value) = function.builtin_property(key.string())
         {
             return Some(value);
+        }
+        if let Some(array) = self.as_array() {
+            if let Some(index) = key.array_index() {
+                return array.element(index);
+            }
+            if key.string().eq_ascii("length") {
+                return Some(array.length_value());
+            }
         }
         self.data().properties.borrow().get(key)
     }
@@ -121,7 +160,7 @@ impl ObjectHeader {
             if object.is_read_only(key) {
                 return Ok(());
             }
-            if object.data().properties.borrow().get(key).is_some() {
+            if object.own_property(key).is_some() {
                 break;
             }
             if is_proto_accessor(object, key) {
@@ -133,19 +172,48 @@ impl ObjectHeader {
             }
             current = object.prototype();
         }
-        self.define(key, value);
+        if let Some(array) = self.as_array() {
+            if let Some(index) = key.array_index() {
+                array.set_element(index, value);
+                return Ok(());
+            }
+            if key.string().eq_ascii("length") {
+                return array.set_length(value);
+            }
+        }
+        self.data().properties.borrow_mut().assign(key, value);
         Ok(())
     }
 
-    /// Creates or changes an own property without looking at the prototype chain, as an object literal does.
+    /// Creates or changes an own enumerable property without looking at the prototype chain, as an object literal
+    /// does. Arrays get their elements through [`Array`] instead.
     pub fn define(&'static self, key: PropertyKey, value: Value) {
-        self.data().properties.borrow_mut().insert(key, value);
+        debug_assert!(self.as_array().is_none(), "arrays define elements");
+        self.data().properties.borrow_mut().insert(key, value, true);
     }
 
-    /// Removes an own property. A function's `length` and `name` cannot be removed yet.
+    /// Creates an own property that is not enumerable, like the built-in methods of a prototype.
+    pub(crate) fn define_hidden(&'static self, key: PropertyKey, value: Value) {
+        self.data()
+            .properties
+            .borrow_mut()
+            .insert(key, value, false);
+    }
+
+    /// Removes an own property. A function's `length` and `name` cannot be removed yet, and an array's `length`
+    /// cannot be removed at all.
     pub fn delete(&'static self, key: PropertyKey) -> bool {
         if self.is_read_only(key) {
             return false;
+        }
+        if let Some(array) = self.as_array() {
+            if let Some(index) = key.array_index() {
+                array.delete_element(index);
+                return true;
+            }
+            if key.string().eq_ascii("length") {
+                return false;
+            }
         }
         self.data().properties.borrow_mut().remove(key);
         true
@@ -284,6 +352,10 @@ impl PropertyKey {
     pub fn array_index(self) -> Option<u32> {
         array_index(self.0)
     }
+
+    pub fn from_index(index: u32) -> PropertyKey {
+        PropertyKey(JsString::new(&index.to_string()))
+    }
 }
 
 impl PartialEq for PropertyKey {
@@ -319,11 +391,19 @@ pub(crate) fn array_index(key: JsString) -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
+/// One own property.
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    key: PropertyKey,
+    value: Value,
+    enumerable: bool,
+}
+
 /// The own properties of an object in the order they were added. A removed property leaves a hole that the next
 /// compaction closes.
 #[derive(Debug, Default)]
 pub(crate) struct Properties {
-    entries: Vec<Option<(PropertyKey, Value)>>,
+    entries: Vec<Option<Entry>>,
     positions: HashMap<PropertyKey, usize>,
     holes: usize,
 }
@@ -331,16 +411,35 @@ pub(crate) struct Properties {
 impl Properties {
     pub(crate) fn get(&self, key: PropertyKey) -> Option<Value> {
         let &position = self.positions.get(&key)?;
-        self.entries[position].map(|(_, value)| value)
+        self.entries[position].map(|entry| entry.value)
     }
 
-    fn insert(&mut self, key: PropertyKey, value: Value) {
+    /// Creates the property, or replaces its value and whether it is enumerable.
+    fn insert(&mut self, key: PropertyKey, value: Value, enumerable: bool) {
+        let entry = Some(Entry {
+            key,
+            value,
+            enumerable,
+        });
         match self.positions.get(&key) {
-            Some(&position) => self.entries[position] = Some((key, value)),
+            Some(&position) => self.entries[position] = entry,
             None => {
                 self.positions.insert(key, self.entries.len());
-                self.entries.push(Some((key, value)));
+                self.entries.push(entry);
             }
+        }
+    }
+
+    /// Changes the value of an existing property and keeps whether it is enumerable, as an assignment does; a new
+    /// property is enumerable.
+    fn assign(&mut self, key: PropertyKey, value: Value) {
+        match self.positions.get(&key) {
+            Some(&position) => {
+                if let Some(entry) = &mut self.entries[position] {
+                    entry.value = value;
+                }
+            }
+            None => self.insert(key, value, true),
         }
     }
 
@@ -358,16 +457,31 @@ impl Properties {
         self.entries.retain(Option::is_some);
         self.holes = 0;
         for (position, entry) in self.entries.iter().enumerate() {
-            if let Some((key, _)) = entry {
-                self.positions.insert(*key, position);
+            if let Some(entry) = entry {
+                self.positions.insert(entry.key, position);
             }
         }
+    }
+
+    fn enumerable(&self) -> impl Iterator<Item = (PropertyKey, Value)> {
+        self.entries
+            .iter()
+            .flatten()
+            .filter(|entry| entry.enumerable)
+            .map(|entry| (entry.key, entry.value))
+    }
+
+    /// The enumerable properties whose keys are no array indices, in the order they were added.
+    pub(crate) fn named(&self) -> Vec<(PropertyKey, Value)> {
+        self.enumerable()
+            .filter(|(key, _)| key.array_index().is_none())
+            .collect()
     }
 
     pub(crate) fn ordered(&self) -> Vec<(PropertyKey, Value)> {
         let mut indexed: Vec<(u32, PropertyKey, Value)> = Vec::new();
         let mut named: Vec<(PropertyKey, Value)> = Vec::new();
-        for &(key, value) in self.entries.iter().flatten() {
+        for (key, value) in self.enumerable() {
             match key.array_index() {
                 Some(index) => indexed.push((index, key, value)),
                 None => named.push((key, value)),
@@ -559,6 +673,18 @@ mod tests {
             object.prototype().unwrap(),
             object_prototype()
         ));
+    }
+
+    #[test]
+    fn a_hidden_property_is_not_listed_and_stays_hidden_when_assigned() {
+        let object = Object::new().header();
+        object.define_hidden(key("hidden"), Value::TRUE);
+        object.set(key("hidden"), Value::FALSE).unwrap();
+        object.set(key("shown"), Value::TRUE).unwrap();
+
+        assert_eq!(names(object.as_object().unwrap()), ["shown"]);
+        assert_eq!(object.get(key("hidden"), object.as_value()), Value::FALSE);
+        assert!(object.has(key("hidden")));
     }
 
     #[test]

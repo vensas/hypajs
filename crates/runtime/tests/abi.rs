@@ -152,6 +152,7 @@ fn console_log_prints_string_values() {
 
 unsafe extern "C" fn second_argument(
     callee: Value,
+    _: Value,
     arguments: *const Value,
     count: usize,
 ) -> Value {
@@ -195,7 +196,12 @@ fn a_function_made_through_the_c_abi_is_called_with_its_arguments() {
     assert_eq!(get_length(function), int(2));
 }
 
-unsafe extern "C" fn read_first_capture(callee: Value, _: *const Value, _: usize) -> Value {
+unsafe extern "C" fn read_first_capture(
+    callee: Value,
+    _: Value,
+    _: *const Value,
+    _: usize,
+) -> Value {
     unsafe { *hypajs_capture(callee, 0) }
 }
 

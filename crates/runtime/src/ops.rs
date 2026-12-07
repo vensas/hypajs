@@ -165,9 +165,28 @@ pub fn get_property(object: Value, key: Value) -> Result<Value, JsError> {
         Kind::String(string) => Ok(string_property(string, key)
             .unwrap_or_else(|| inherited_property(PropertyKey::from_value(key)))),
         Kind::HeapPointer(_) => Ok(object.as_object().map_or(Value::UNDEFINED, |header| {
+            if let Some(array) = header.as_array()
+                && let Some(element) = index_of(key).and_then(|index| array.element(index))
+            {
+                return element;
+            }
             header.get(PropertyKey::from_value(key), object)
         })),
         _ => Ok(inherited_property(PropertyKey::from_value(key))),
+    }
+}
+
+/// The array index a key names, found without converting a number key to a string.
+fn index_of(key: Value) -> Option<u32> {
+    match key.kind() {
+        Kind::Int32(index) => u32::try_from(index).ok(),
+        Kind::Double(number)
+            if number.fract() == 0.0 && (0.0..4_294_967_295.0).contains(&number) =>
+        {
+            Some(number as u32)
+        }
+        Kind::String(key) => array_index(key),
+        _ => None,
     }
 }
 
@@ -192,7 +211,13 @@ pub fn set_property(object: Value, key: Value, value: Value) -> Result<(), JsErr
             to_string(key).to_string_lossy()
         ))),
         Kind::HeapPointer(_) => match object.as_object() {
-            Some(header) => header.set(PropertyKey::from_value(key), value),
+            Some(header) => match (header.as_array(), index_of(key)) {
+                (Some(array), Some(index)) => {
+                    array.set_element(index, value);
+                    Ok(())
+                }
+                _ => header.set(PropertyKey::from_value(key), value),
+            },
             None => Ok(()),
         },
         _ => Ok(()),
@@ -265,7 +290,7 @@ mod tests {
         Object::new().as_value()
     }
 
-    unsafe extern "C" fn no_code(_: Value, _: *const Value, _: usize) -> Value {
+    unsafe extern "C" fn no_code(_: Value, _: Value, _: *const Value, _: usize) -> Value {
         Value::UNDEFINED
     }
 

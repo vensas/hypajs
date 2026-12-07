@@ -1,3 +1,4 @@
+use crate::array::join;
 use crate::parse::string_to_number;
 use crate::print::number_to_string;
 use crate::string::{JsString, StaticString};
@@ -49,11 +50,13 @@ impl TypeOf {
     }
 }
 
-/// ECMAScript ToNumber. An object converts to NaN: the text of a function or `[object Object]` is no number.
+/// ECMAScript ToNumber. An object converts to the number of its ToString: NaN for a function or `[object Object]`,
+/// and the number of the joined elements for an array, so `+[]` is 0 and `+[7]` is 7.
 pub fn to_number(value: Value) -> f64 {
     match value.kind() {
         Kind::String(string) => string_to_number(&string.to_string_lossy()),
-        Kind::Undefined | Kind::HeapPointer(_) => f64::NAN,
+        Kind::HeapPointer(_) => string_to_number(&to_string(value).to_string_lossy()),
+        Kind::Undefined => f64::NAN,
         Kind::Null => 0.0,
         Kind::Boolean(value) => f64::from(u8::from(value)),
         Kind::Int32(value) => f64::from(value),
@@ -73,8 +76,8 @@ pub fn to_boolean(value: Value) -> bool {
     }
 }
 
-/// ECMAScript ToString. A function converts to its source text and any other object to `[object Object]`; an
-/// object's own `toString` is not called yet.
+/// ECMAScript ToString. A function converts to its source text, an array to its elements joined with `,` and any
+/// other object to `[object Object]`; an object's own `toString` is not called yet.
 pub fn to_string(value: Value) -> JsString {
     match value.kind() {
         Kind::String(string) => string,
@@ -84,10 +87,16 @@ pub fn to_string(value: Value) -> JsString {
         Kind::Boolean(false) => FALSE.get(),
         Kind::Int32(number) => JsString::new(&number.to_string()),
         Kind::Double(number) => JsString::new(&number_to_string(number)),
-        Kind::HeapPointer(_) => match value.as_function() {
-            Some(function) => function.source(),
-            None => JsString::new("[object Object]"),
-        },
+        Kind::HeapPointer(_) => {
+            let object = value.as_object();
+            if let Some(function) = value.as_function() {
+                function.source()
+            } else if let Some(array) = object.and_then(|object| object.as_array()) {
+                join(array)
+            } else {
+                JsString::new("[object Object]")
+            }
+        }
     }
 }
 
@@ -106,6 +115,7 @@ pub fn type_of(value: Value) -> TypeOf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::array::Array;
     use crate::function::Function;
     use crate::object::Object;
 
@@ -113,7 +123,7 @@ mod tests {
         Object::new().as_value()
     }
 
-    unsafe extern "C" fn no_code(_: Value, _: *const Value, _: usize) -> Value {
+    unsafe extern "C" fn no_code(_: Value, _: Value, _: *const Value, _: usize) -> Value {
         Value::UNDEFINED
     }
 
@@ -242,5 +252,19 @@ mod tests {
         assert!(to_boolean(value));
         assert_eq!(type_of(value), TypeOf::Function);
         assert_to_string(value, "function f() {}");
+    }
+
+    #[test]
+    fn an_array_converts_through_its_joined_elements() {
+        let array = Array::from_values(&[Value::from_i32(1), string("2")]).as_value();
+        let single = Array::from_values(&[Value::from_i32(7)]).as_value();
+        let empty = Array::from_values(&[]).as_value();
+
+        assert_to_string(array, "1,2");
+        assert!(to_number(array).is_nan());
+        assert_eq!(to_number(single), 7.0);
+        assert_eq!(to_number(empty), 0.0);
+        assert!(to_boolean(empty));
+        assert_eq!(type_of(array), TypeOf::Object);
     }
 }

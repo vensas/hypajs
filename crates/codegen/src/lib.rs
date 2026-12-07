@@ -63,8 +63,9 @@ declare i64 @hypajs_argument(ptr, i64, i64)
 ";
 
 /// Returns an LLVM module whose `main` function runs the program and returns 0. Each HIR function becomes an
-/// internal function `@function.<n>` that takes the function object, a pointer to the arguments and their count. A
-/// function reads the cells of its captured slots from the function object.
+/// internal function `@function.<n>` that takes the function object, the `this` value of the call, a pointer to the
+/// arguments and their count; it ignores `this` until the HIR has it. A function reads the cells of its captured slots
+/// from the function object.
 pub fn emit_ir(program: &Program) -> Result<String, CodegenError> {
     let mut owned = vec![false; program.slots.len()];
     for function in &program.functions {
@@ -217,7 +218,7 @@ impl<'a> Emitter<'a> {
     /// A function without a `return` on its last path returns `undefined`.
     fn finish_function(&mut self, id: FunctionId) -> String {
         format!(
-            "\ndefine internal i64 @function.{}(i64 %callee, ptr %arguments, i64 %count) {{\nentry:\n{entry}{body}  \
+            "\ndefine internal i64 @function.{}(i64 %callee, i64 %this, ptr %arguments, i64 %count) {{\nentry:\n{entry}{body}  \
              ret i64 {}\n}}\n",
             id.0,
             constant(Value::UNDEFINED.to_bits()),
@@ -1276,7 +1277,7 @@ mod tests {
 
         assert!(
             function.starts_with(
-                "define internal i64 @function.0(i64 %callee, ptr %arguments, i64 %count) {\nentry:\n  \
+                "define internal i64 @function.0(i64 %callee, i64 %this, ptr %arguments, i64 %count) {\nentry:\n  \
                  %slot.1 = alloca i64\n"
             ),
             "{ir}"

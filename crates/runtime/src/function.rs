@@ -9,9 +9,15 @@ use crate::object::{ObjectData, ObjectHeader, ObjectKind, function_prototype};
 use crate::string::JsString;
 use crate::value::Value;
 
-/// The compiled code of a function. It receives the function object it was called through and the arguments; it
-/// reads a parameter beyond `count` as `undefined`.
-pub type Code = unsafe extern "C" fn(callee: Value, arguments: *const Value, count: usize) -> Value;
+/// The compiled code of a function. It receives the function object it was called through, the `this` value of the
+/// call and the arguments; it reads a parameter beyond `count` as `undefined`. Compiled functions ignore `this` until
+/// the compiler supports it; built-in methods such as `push` read it.
+pub type Code = unsafe extern "C" fn(
+    callee: Value,
+    this: Value,
+    arguments: *const Value,
+    count: usize,
+) -> Value;
 
 #[derive(Debug)]
 #[repr(C)]
@@ -37,6 +43,12 @@ impl Function {
     /// Allocates a function object that captures nothing. It is never freed.
     pub fn new(code: Code, name: JsString, length: usize, source: JsString) -> &'static Function {
         Function::closure(code, name, length, source, Vec::new())
+    }
+
+    /// Allocates a built-in function, whose source text is `function name() { [native code] }`. It is never freed.
+    pub fn native(code: Code, name: &str, length: usize) -> &'static Function {
+        let source = JsString::new(&format!("function {name}() {{ [native code] }}"));
+        Function::new(code, JsString::new(name), length, source)
     }
 
     /// Allocates a function object that holds the cells of its captured variables. It is never freed.
@@ -108,11 +120,27 @@ impl Function {
         self.captures.get(index).copied()
     }
 
+    /// Calls the function with `this` undefined, as a plain call `f()` does.
+    ///
     /// # Safety
     ///
     /// `arguments` points to `count` initialised values, or `count` is 0.
     pub unsafe fn call(&'static self, arguments: *const Value, count: usize) -> Value {
-        unsafe { (self.code)(self.as_value(), arguments, count) }
+        unsafe { self.call_with_this(Value::UNDEFINED, arguments, count) }
+    }
+
+    /// Calls the function with `this`, as a method call `object.f()` does with the object.
+    ///
+    /// # Safety
+    ///
+    /// `arguments` points to `count` initialised values, or `count` is 0.
+    pub unsafe fn call_with_this(
+        &'static self,
+        this: Value,
+        arguments: *const Value,
+        count: usize,
+    ) -> Value {
+        unsafe { (self.code)(self.as_value(), this, arguments, count) }
     }
 }
 
@@ -120,9 +148,33 @@ impl Function {
 mod tests {
     use super::*;
 
-    unsafe extern "C" fn count_arguments(callee: Value, _: *const Value, count: usize) -> Value {
+    unsafe extern "C" fn count_arguments(
+        callee: Value,
+        _: Value,
+        _: *const Value,
+        count: usize,
+    ) -> Value {
         assert!(callee.as_function().is_some());
         Value::from_i32(count as i32)
+    }
+
+    unsafe extern "C" fn return_this(_: Value, this: Value, _: *const Value, _: usize) -> Value {
+        this
+    }
+
+    #[test]
+    fn a_plain_call_passes_undefined_as_this_and_a_method_call_its_receiver() {
+        let function = Function::native(return_this, "f", 0);
+
+        assert_eq!(
+            unsafe { function.call(std::ptr::null(), 0) },
+            Value::UNDEFINED
+        );
+        assert_eq!(
+            unsafe { function.call_with_this(Value::TRUE, std::ptr::null(), 0) },
+            Value::TRUE
+        );
+        assert!(function.source().eq_ascii("function f() { [native code] }"));
     }
 
     #[test]
