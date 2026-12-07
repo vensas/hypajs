@@ -1214,4 +1214,106 @@ mod tests {
             "{\n  a: { b: { c: { d: {} } } }\n}\n"
         );
     }
+
+    fn array(values: &[Value]) -> Value {
+        Array::from_values(values).as_value()
+    }
+
+    fn numbers(count: i32) -> Value {
+        array(&(0..count).map(Value::from_i32).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn an_array_prints_its_elements_holes_and_named_properties() {
+        let named = array(&[Value::from_i32(1)]);
+        set(named, "x", Value::TRUE);
+        let sparse = array(&[]);
+        set(sparse, "3", string("d"));
+
+        assert_eq!(inspect(array(&[])), "[]");
+        assert_eq!(
+            inspect(array(&[Value::from_i32(1), string("a"), Value::NULL])),
+            "[ 1, 'a', null ]"
+        );
+        assert_eq!(
+            inspect(array(&[
+                Value::HOLE,
+                Value::from_i32(1),
+                Value::HOLE,
+                Value::HOLE
+            ])),
+            "[ <1 empty item>, 1, <2 empty items> ]"
+        );
+        assert_eq!(inspect(sparse), "[ <3 empty items>, 'd' ]");
+        assert_eq!(inspect(named), "[ 1, x: true ]");
+    }
+
+    #[test]
+    fn arrays_deeper_than_two_levels_print_as_their_kind() {
+        let deep = array(&[array(&[array(&[array(&[Value::from_i32(1)])])])]);
+
+        assert_eq!(inspect(deep), "[ [ [ [Array] ] ] ]");
+    }
+
+    #[test]
+    fn an_array_inside_itself_prints_as_a_numbered_reference() {
+        let value = array(&[Value::from_i32(1)]);
+        set(value, "1", value);
+
+        assert_eq!(inspect(value), "<ref *1> [ 1, [Circular *1] ]");
+    }
+
+    #[test]
+    fn more_than_six_short_entries_are_grouped_into_columns() {
+        assert_eq!(inspect(numbers(6)), "[ 0, 1, 2, 3, 4, 5 ]");
+        assert_eq!(inspect(numbers(7)), "[\n  0, 1, 2, 3,\n  4, 5, 6\n]");
+        let words = array(&[
+            string("a"),
+            string("bb"),
+            string("c"),
+            string("d"),
+            string("e"),
+            string("f"),
+            string("g"),
+        ]);
+        assert_eq!(
+            inspect(words),
+            "[\n  'a', 'bb', 'c',\n  'd', 'e',  'f',\n  'g'\n]"
+        );
+    }
+
+    #[test]
+    fn at_most_one_hundred_elements_are_printed() {
+        let text = inspect(numbers(101));
+
+        assert!(
+            text.ends_with("  96, 97, 98, 99,\n  ... 1 more item\n]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_prototype_of_an_array_decides_its_prefix() {
+        let orphan = array(&[Value::from_i32(1)]);
+        set(orphan, "__proto__", Value::NULL);
+
+        assert_eq!(inspect(orphan), "[Array(1): null prototype] [ 1 ]");
+        assert_eq!(inspect(array_prototype().as_value()), "Object(0) []");
+    }
+
+    #[test]
+    fn format_specifiers_print_arrays_like_node() {
+        let value = array(&[
+            Value::from_i32(1),
+            Value::UNDEFINED,
+            Value::HOLE,
+            array(&[Value::from_i32(2)]),
+        ]);
+
+        assert_eq!(
+            console_log_line(&[string("%j|%o|%s"), value, value, value]),
+            "[1,null,null,[2]]|[ 1, undefined, <1 empty item>, [ 2, [length]: 1 ], [length]: 4 ]|\
+             [ 1, undefined, <1 empty item>, [Array] ]\n"
+        );
+    }
 }

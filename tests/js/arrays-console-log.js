@@ -1,0 +1,70 @@
+console.log([]);
+console.log([1, 2, 3]);
+console.log(["a", 'it\'s', "b\nc"], [true, null, undefined], [-0, 1.5, NaN, -Infinity]);
+console.log([[1, [2, [3, [4]]]]], [{ a: [1, { b: [2] }] }]);
+console.log([1, , 3], [, , ], [1, , , , 5], [ , 1]);
+const sparse = [];
+sparse[3] = "d";
+sparse[10] = "k";
+console.log(sparse);
+const named = [1, 2];
+named.label = "pair";
+named["key with space"] = 0;
+console.log(named);
+const onlyNamed = [];
+onlyNamed.x = 1;
+console.log(onlyNamed);
+const self = [1];
+self.push(self);
+console.log(self);
+const shared = [0];
+console.log([shared, shared], { list: [shared] });
+console.log([function f() {}, () => 1, {}]);
+console.log([1, 2, 3, 4, 5, 6]);
+console.log([1, 2, 3, 4, 5, 6, 7]);
+console.log(["a", "b", "c", "d", "e", "f", "g"]);
+console.log([1, "b", 3, "d", 5, "f", 7, "h"]);
+const numbers = [];
+let i = 0;
+while (i < 30) {
+  numbers.push(i * 1000);
+  i++;
+}
+console.log(numbers);
+const long = [];
+i = 0;
+while (i < 120) {
+  long.push(i);
+  i++;
+}
+console.log(long);
+const longHoles = [];
+longHoles[150] = 1;
+longHoles[0] = 0;
+console.log(longHoles);
+const words = [];
+i = 0;
+while (i < 26) {
+  words.push("word number " + i);
+  i++;
+}
+console.log(words);
+console.log(["a long string that takes up a lot of the line", "another long string that does too"]);
+console.log({ nested: { deeper: [1, 2, 3] } }, [[[[]]]], [[[[1]]]]);
+const nullProto = [1, 2];
+nullProto.__proto__ = null;
+console.log(nullProto, [[[nullProto]]]);
+const emptyNull = [];
+emptyNull.__proto__ = null;
+console.log(emptyNull);
+console.log([].__proto__, { __proto__: [] }, [[[{ __proto__: [] }]]]);
+console.log("%o", [1, [2]]);
+console.log("%O", [1, [2]]);
+console.log("%j", [1, undefined, () => 1, , null, "x", [2, {}]]);
+console.log("%s and %s", [1, [2, [3]]], []);
+console.log("%d %i %f", [7], ["8.5"], [9.25]);
+const mixed = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+mixed.name = "ten";
+console.log(mixed);
+console.log([1.25, 100, -3, 4, 5000, 6, 70000, 8]);
+console.log([[1, 2, 3, 4, 5, 6, 7], [8]]);

@@ -118,6 +118,66 @@ fn calling_a_value_that_is_not_a_function_is_an_uncaught_type_error() {
 }
 
 #[test]
+fn iterating_a_value_that_is_not_iterable_is_an_uncaught_type_error() {
+    let output = build_and_run(
+        "not-iterable",
+        &Path::new(PROGRAMS).join("arrays-not-iterable.js"),
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "Uncaught TypeError: o.a is not iterable\n"
+    );
+}
+
+#[test]
+fn an_invalid_array_length_is_an_uncaught_range_error() {
+    let output = build_and_run(
+        "invalid-length",
+        &Path::new(PROGRAMS).join("arrays-invalid-length.js"),
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "[ 1, 2 ]\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "Uncaught RangeError: Invalid array length\n"
+    );
+}
+
+#[test]
+fn calling_a_property_that_is_not_a_function_names_the_property() {
+    let output = build_and_run(
+        "method-not-a-function",
+        &Path::new(PROGRAMS).join("method-not-a-function.js"),
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "before\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "Uncaught TypeError: o.a.f is not a function\n"
+    );
+}
+
+#[test]
+fn push_without_an_array_is_an_uncaught_type_error() {
+    let output = build_and_run(
+        "push-detached",
+        &Path::new(PROGRAMS).join("arrays-push-detached.js"),
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "before\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "Uncaught TypeError: Cannot convert undefined or null to object\n"
+    );
+}
+
+#[test]
 fn a_string_beyond_the_maximum_length_is_an_uncaught_range_error() {
     let output = build_and_run("too-long", &Path::new(PROGRAMS).join("string-too-long.js"));
 

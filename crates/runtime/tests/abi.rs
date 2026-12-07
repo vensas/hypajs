@@ -1,9 +1,10 @@
 use hypajs_runtime::{
-    JsString, TypeOf, Value, hypajs_add, hypajs_argument, hypajs_call, hypajs_capture,
-    hypajs_console_log, hypajs_define_named_property, hypajs_define_property,
+    JsString, TypeOf, Value, hypajs_add, hypajs_argument, hypajs_call, hypajs_call_method,
+    hypajs_capture, hypajs_console_log, hypajs_define_named_property, hypajs_define_property,
     hypajs_delete_property, hypajs_div, hypajs_get_property, hypajs_greater_equal,
-    hypajs_greater_than, hypajs_has_property, hypajs_init_prototype, hypajs_less_equal,
-    hypajs_less_than, hypajs_loose_equals, hypajs_mul, hypajs_neg, hypajs_new_cell,
+    hypajs_greater_than, hypajs_has_property, hypajs_init_prototype, hypajs_iterate,
+    hypajs_iterator_step, hypajs_iterator_value, hypajs_less_equal, hypajs_less_than,
+    hypajs_loose_equals, hypajs_mul, hypajs_neg, hypajs_new_array, hypajs_new_cell,
     hypajs_new_function, hypajs_new_object, hypajs_object_prototype, hypajs_rem,
     hypajs_set_property, hypajs_strict_equals, hypajs_sub, hypajs_to_boolean, hypajs_to_number,
     hypajs_to_number_value, hypajs_to_string, hypajs_typeof, hypajs_typeof_value,
@@ -291,4 +292,34 @@ fn objects_made_through_the_c_abi_read_write_and_delete_properties() {
         hypajs_get_property(prototype, string("__proto__")),
         Value::NULL
     );
+}
+
+#[test]
+fn an_array_made_through_the_c_abi_is_pushed_and_iterated() {
+    let values = [int(1), Value::HOLE];
+    let array = unsafe { hypajs_new_array(values.as_ptr(), values.len()) };
+    let push = hypajs_get_property(array, string("push"));
+    let pushed = [int(3)];
+    let text = "a.push";
+
+    let length = unsafe {
+        hypajs_call_method(
+            push,
+            array,
+            pushed.as_ptr(),
+            pushed.len(),
+            text.as_ptr(),
+            text.len(),
+        )
+    };
+    let iterator = unsafe { hypajs_iterate(array, text.as_ptr(), 1) };
+    let mut seen = Vec::new();
+    while hypajs_iterator_step(iterator) {
+        seen.push(hypajs_iterator_value(iterator));
+    }
+
+    assert_eq!(length, int(3));
+    assert_eq!(seen, [int(1), Value::UNDEFINED, int(3)]);
+    assert_eq!(get_length(array), int(3));
+    assert_text(hypajs_to_string(array), "1,,3");
 }
