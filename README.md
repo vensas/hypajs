@@ -120,7 +120,9 @@ without labels, labeled statements, block statements, the conditional operator, 
 `.length` and `[key]`, and calls to `console.log`. A string's `length` and indices count UTF-16 code units; every
 other property of a string, number or boolean reads as `undefined`, and other property names after `.` are errors.
 Assigning to a `const`, declaring a `let` or `const` name twice in one scope or also with `var`, and declaring
-`undefined`, `NaN` or `Infinity` with `var` or at the top level are errors. Every other construct is an error that names it.
+`undefined`, `NaN` or `Infinity` with `var` or at the top level are errors. An assignment to a `const` is an error
+even where it never runs, such as in an `if` branch that is not taken, while Node throws a TypeError only when it
+runs. Every other construct is an error that names it.
 
 ## Layout
 
