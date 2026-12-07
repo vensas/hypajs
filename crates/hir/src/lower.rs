@@ -2066,4 +2066,16 @@ mod tests {
             "slots\nbody\n  expr (function #0)\nfunction #0\n  body\n    return undefined\n"
         );
     }
+
+    #[test]
+    fn assigning_to_the_name_of_a_function_expression_is_an_error() {
+        assert_eq!(
+            messages("(function g() {\n  g = 1;\n});"),
+            [(
+                2,
+                3,
+                "cannot assign to `g` because it is a constant".to_owned()
+            )]
+        );
+    }
 }
