@@ -4,7 +4,8 @@ An ahead-of-time compiler that turns JavaScript and TypeScript into native binar
 high execution speed.
 
 Status: `hypajs build` compiles a small subset of JavaScript to a native executable: number, boolean, string, `null` and
-`undefined` values, variables, operators, control flow, functions, objects and `console.log`. `hypajs check` parses a
+`undefined` values, variables, operators, control flow, functions, objects, arrays and `console.log`. `hypajs check`
+parses a
 JavaScript file and reports errors, and `hypajs dump-hir` prints the high-level intermediate representation (HIR). See
 [docs/design.md](docs/design.md).
 
@@ -56,10 +57,11 @@ cargo run -p hypajs -- build app.js -o app
 file are printed like those of `check`, and the command exits 1. The executable prints what Node prints for the
 same file. A `let` or `const` read or written before its declaration prints
 `Uncaught ReferenceError: Cannot access 'a' before initialization` on stderr and exits 1. Reading, writing or
-deleting a property of `undefined` or `null`, `in` with a right operand that is no object, a cyclic `__proto__` and
-building a string longer than 536870888 code units end the same way with a TypeError or a RangeError. Calling a value
-that is not a function prints `Uncaught TypeError: x is not a function` and exits 1. Deep recursion overflows the
-native stack and crashes instead of throwing a RangeError.
+deleting a property of `undefined` or `null`, `in` with a right operand that is no object, a cyclic `__proto__`,
+building a string longer than 536870888 code units, setting an array's `length` to anything but an integer from 0 to
+4294967295 and `for`-`of` over a value that is not iterable end the same way with a TypeError or a RangeError. Calling
+a value that is not a function prints `Uncaught TypeError: x is not a function` and exits 1. Deep recursion overflows
+the native stack and crashes instead of throwing a RangeError.
 
 `build` supports everything in the HIR (see below). A string is stored with one byte per code unit when all its units
 fit Latin-1, and with two bytes per UTF-16 code unit otherwise. String memory is never freed yet. `console.log`
@@ -84,6 +86,22 @@ Objects still differ from Node in a few places. `Object.prototype` has none of i
 way where Node throws a TypeError. Strings, numbers and booleans have no prototypes of their own yet, so their
 `__proto__` is `Object.prototype`, and `Function.prototype` prints as `{}`. A function has no `prototype` property,
 and its `length` and `name` can't be deleted.
+
+An array keeps its elements apart from its other properties: up to 1024 elements past its end in one block, in
+which a missing element is a hole, and elements further out one by one, so `a[4294967294] = 1` stores one element.
+Writing an index at or past the end makes the array longer, setting `length` removes the elements from the new
+length on or adds holes, and `delete` leaves a hole. Every array inherits from `Array.prototype`, an array with the
+methods `push` and `pop`. A hole reads through the prototype chain. `for`-`of` steps through an array, reading its
+`length` before each step, or through the code points of a string. Arrays convert to a string by joining their
+elements with `,`, so `[1, [2, 3]] + ''` is `1,2,3`. `console.log` prints arrays like Node: up to 100 elements with
+`<n empty items>` for holes, then the other properties, and with more than six entries in aligned columns. `%o` also
+prints `[length]`. Array memory is never freed yet.
+
+Arrays still differ from Node in a few places. `Array.prototype` has only `push` and `pop`, and there is no `Array`
+global. An array converts to a string without calling its own `join` or `toString`. A method call passes the object
+as `this` only to `push` and `pop`, because compiled functions can't use `this` yet. Calling `push` or `pop` on a
+string, number or boolean changes a new empty object instead of the value's wrapper object. `for`-`of` doesn't call
+`Symbol.iterator`: it iterates strings and objects whose prototype chain reaches `Array.prototype`.
 
 ## Check a file
 
@@ -135,6 +153,10 @@ Statements inside a block, an `if` or a loop are indented below it. `while`, `do
 its `init` runs each time the block is entered, so each loop iteration has a fresh variable. `?:` prints as
 `(cond ...)`, and `&&`, `||` and `??` as `(and ...)`, `(or ...)` and `(nullish ...)`.
 
+`(array 1 hole 2)` makes an array from a literal, with `hole` for each elision. `(call-method o k args...)` reads
+the property `k` of `o` and calls it with `o` as `this`. A `for`-`of` loop stores `(iterate value)` in a `temp` slot
+and prints as a loop `while (iterator-step $n)` whose body first stores `(iterator-value $n)` in its variable.
+
 `(object ("a" 1) (__proto__ p))` makes an object from a literal, with one entry per property in source order;
 `(named k f)` is an entry whose anonymous function is named after its computed key when the object is made.
 `(get o k)`, `(set o k v)` and `(delete o k)` read, write and delete a property, `(in k o)` is the `in` operator and
@@ -161,12 +183,14 @@ labels, labeled statements, block statements, the conditional operator, `&&`, `|
 `%=`, `++`, `--`, the unary operators `-`, `+`, `!`, `typeof` and `void`, the operators `+ - * / %`,
 `== != === !== < <= > >=`, `in`, the comma operator, object literals with `key: value`, shorthand, string, number and
 computed keys and `__proto__: value`, reading, assigning, updating and deleting properties with `.name` and `[key]`,
-`Object.prototype`, function declarations, function expressions, arrow functions, `return`, calls to functions and
-calls to `console.log`. A call with fewer arguments than parameters passes `undefined` for the rest; extra arguments
+`Object.prototype`, array literals with holes, `for`-`of` with a declaration, a variable or a property as its target,
+function declarations, function expressions, arrow functions, `return`, calls to functions, method calls and calls to
+`console.log`. A call with fewer arguments than parameters passes `undefined` for the rest; extra arguments
 are evaluated and ignored. A function can use the variables of every enclosing function and block, and of the
-program's top level. Function declarations inside a block, method calls, `this`, `arguments`, default and rest
-parameters, generators and async functions are errors, and so are methods, getters, setters, spread and a second
-`__proto__: value` in object literals, `delete` of a variable and any other use of `Object`. An anonymous function or
+program's top level. Function declarations inside a block, `this`, `arguments`, default and rest parameters,
+generators and async functions are errors, and so are methods, getters, setters, spread and a second `__proto__:
+value` in object literals, spread in array literals and calls, destructuring, `for await`, calls of `console` methods
+other than `log`, `delete` of a variable and any other use of `Object`. An anonymous function or
 arrow stored under a computed key takes the key as its name. A string's `length` and indices count UTF-16 code units,
 and a function's `length` and `name` are its parameter count and name; every other property of a string, number or
 boolean comes from `Object.prototype`. Assigning to a `const`, declaring a `let` or `const` name twice in one scope or

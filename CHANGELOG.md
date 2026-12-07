@@ -49,5 +49,11 @@
   `undefined` or `null` and `in` on a primitive throw an uncaught TypeError. An anonymous function under a computed
   key is named after the key, and a second `__proto__: value` in a literal is an error. An object converts to a
   primitive as `[object Object]`, and `Object.prototype` has no built-in methods yet.
+- Add arrays: array literals with holes, index reads and writes with any key, `length` that truncates or extends,
+  `delete` that leaves a hole, `push`, `pop` and `for`-`of` over arrays and strings with a fresh `let` or `const` per
+  iteration. Method calls `o.f(...)` now build and pass `o` as `this`, which compiled functions ignore until `this`
+  exists. `console.log` prints arrays like Node, with empty items, extra properties, columns for more than six
+  entries and at most 100 elements. An array converts to a string by joining its elements with `,`. An invalid
+  `length` and `for`-`of` over a value that is not iterable throw an uncaught RangeError or TypeError.
 - CI checks pull requests on Linux only and checks pushes to `main` and manual runs on Linux and macOS. Each
   check times out after 30 minutes.
