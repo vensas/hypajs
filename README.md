@@ -107,13 +107,20 @@ body
 Every variable is a numbered slot. `init` ends the temporal dead zone of a `let` or `const`. `load-tdz` and
 `store-tdz` mark a read or write before that point, which throws a ReferenceError when it runs.
 
+Statements inside a block, an `if` or a loop are indented below it. `while`, `do`-`while` and `for` all print as
+`loop #n` with `while <test>` or `do-while <test>` and `update <expr>`; `#n` numbers the loop or labeled statement that
+`break #n` and `continue #n` jump to. A `let` or `const` declared in a block or a `for` header gets its own slot, and
+its `init` runs each time the block is entered, so each loop iteration has a fresh variable. `?:` prints as
+`(cond ...)`, and `&&`, `||` and `??` as `(and ...)`, `(or ...)` and `(nullish ...)`.
+
 The HIR covers number, boolean, string, `null` and `undefined` literals, template literals without a tag, `var`,
-`let` and `const` at the top level of a file, `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `++`, `--`, the unary operators `-`,
+`let` and `const` with block scoping, `if`/`else`, `while`, `do`-`while`, `for`, `break` and `continue` with and
+without labels, labeled statements, block statements, the conditional operator, `&&`, `||`, `??`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `++`, `--`, the unary operators `-`,
 `+`, `!`, `typeof` and `void`, the operators `+ - * / %`, `== != === !== < <= > >=`, the comma operator, reading
 `.length` and `[key]`, and calls to `console.log`. A string's `length` and indices count UTF-16 code units; every
 other property of a string, number or boolean reads as `undefined`, and other property names after `.` are errors.
-Assigning to a `const`, declaring a `let` or `const` name twice and declaring `undefined`, `NaN` or `Infinity` are
-errors. Every other construct is an error that names it.
+Assigning to a `const`, declaring a `let` or `const` name twice in one scope or also with `var`, and declaring
+`undefined`, `NaN` or `Infinity` with `var` or at the top level are errors. Every other construct is an error that names it.
 
 ## Layout
 
