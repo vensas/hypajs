@@ -13,10 +13,12 @@ pub use abi::*;
 pub use convert::{TypeOf, to_boolean, to_number, to_string, type_of};
 pub use error::JsError;
 pub use function::{Cell, Code, Function};
-pub use object::{ObjectHeader, ObjectKind};
+pub use object::{
+    Object, ObjectHeader, ObjectKind, PropertyKey, function_prototype, object_prototype,
+};
 pub use ops::{
-    add, div, get_property, greater_equal, greater_than, less_equal, less_than, loose_equals, mul,
-    neg, rem, strict_equals, sub,
+    add, delete_property, div, get_property, greater_equal, greater_than, has_property, less_equal,
+    less_than, loose_equals, mul, neg, rem, set_property, strict_equals, sub,
 };
 pub use parse::{parse_float, parse_int, string_to_number};
 pub use print::{console_log_line, inspect, number_to_string};

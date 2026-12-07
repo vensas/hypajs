@@ -1,10 +1,11 @@
 //! Function objects. A function is a heap object that holds the compiled code, its name, its parameter count, its
-//! source text and the cells of the variables it captures.
+//! source text and the cells of the variables it captures. Like every object it has a prototype,
+//! `Function.prototype`, and properties.
 //!
 //! A cell is a heap slot that holds the value of one captured variable. The frame that declares the variable and every
 //! function object that captures it point to the same cell, so a write through one is seen through all.
 
-use crate::object::{ObjectHeader, ObjectKind};
+use crate::object::{ObjectData, ObjectHeader, ObjectKind, function_prototype};
 use crate::string::JsString;
 use crate::value::Value;
 
@@ -16,8 +17,9 @@ pub type Code = unsafe extern "C" fn(callee: Value, arguments: *const Value, cou
 #[repr(C)]
 pub struct Function {
     header: ObjectHeader,
+    data: ObjectData,
     code: Code,
-    name: JsString,
+    name: std::cell::Cell<JsString>,
     source: JsString,
     length: usize,
     captures: &'static [Cell],
@@ -47,8 +49,9 @@ impl Function {
     ) -> &'static Function {
         Box::leak(Box::new(Function {
             header: ObjectHeader::new(ObjectKind::Function),
+            data: ObjectData::new(Some(function_prototype())),
             code,
-            name,
+            name: std::cell::Cell::new(name),
             source,
             length,
             captures: Box::leak(captures.into_boxed_slice()),
@@ -59,9 +62,35 @@ impl Function {
         Value::from_object(&self.header)
     }
 
+    pub fn header(&'static self) -> &'static ObjectHeader {
+        &self.header
+    }
+
+    pub(crate) fn data(&'static self) -> &'static ObjectData {
+        &self.data
+    }
+
+    /// The read-only `length` and `name` properties.
+    pub(crate) fn builtin_property(&self, key: JsString) -> Option<Value> {
+        if key.eq_ascii("length") {
+            Some(Value::from_i32(
+                i32::try_from(self.length).unwrap_or(i32::MAX),
+            ))
+        } else if key.eq_ascii("name") {
+            Some(Value::from_string(self.name.get()))
+        } else {
+            None
+        }
+    }
+
     /// The name `console.log` prints; empty for an anonymous function.
     pub fn name(&self) -> JsString {
-        self.name
+        self.name.get()
+    }
+
+    /// Names an anonymous function after the computed key it is stored under, as `{ [key]: () => {} }` does.
+    pub(crate) fn set_name(&self, name: JsString) {
+        self.name.set(name);
     }
 
     /// The number of declared parameters, the function's `length`.

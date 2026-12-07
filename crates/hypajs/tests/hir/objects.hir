@@ -1,0 +1,21 @@
+slots
+  $0 const parent
+  $1 const key
+  $2 const child
+  $3 temp
+  $4 temp
+  $5 temp
+  $6 temp
+body
+  init $0:parent (object ("greeting" "hi"))
+  init $1:key "k"
+  init $2:child (object (__proto__ (load $0:parent)) ("a" 1) ("b c" 2) ((load $1:key) 3) ("f" (function #0)))
+  expr (set (load $2:child) "a" 10)
+  expr (sequence (store $3 (load $2:child)) (store $4 (load $1:key)) (set (load $3) (load $4) (add (get (load $3) (load $4)) 1)))
+  expr (sequence (store $6 (load $2:child)) (set (load $6) "a" (add (store $5 (to-number (get (load $6) "a"))) 1)) (load $5))
+  expr (delete (load $2:child) "b c")
+  expr (console.log (in "greeting" (load $2:child)) (get (load $2:child) "greeting"))
+  expr (set object-prototype "shared" true)
+function #0 f
+  body
+    return 1

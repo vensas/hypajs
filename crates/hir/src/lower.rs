@@ -5,15 +5,16 @@ use oxc_ast::ast::{
     Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator,
     AssignmentTarget, BinaryExpression, BinaryOperator, BindingIdentifier, BindingPattern,
     CallExpression, Expression, ForStatement, ForStatementInit, FormalParameters, Function,
-    IdentifierReference, LabelIdentifier, LogicalOperator, Program, SimpleAssignmentTarget,
-    Statement, TemplateLiteral, UnaryExpression, UnaryOperator, UpdateExpression, UpdateOperator,
-    VariableDeclaration, VariableDeclarationKind,
+    IdentifierReference, LabelIdentifier, LogicalOperator, MemberExpression, ObjectExpression,
+    ObjectMethodKind, ObjectPropertyKind, Program, SimpleAssignmentTarget, Statement,
+    StaticMemberExpression, TemplateLiteral, UnaryExpression, UnaryOperator, UpdateExpression,
+    UpdateOperator, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 
 use crate::hir::{
-    self, BinaryOp, Expr, FunctionId, LogicalOp, Slot, SlotId, SlotKind, Stmt, TargetId, Tdz,
-    UnaryOp,
+    self, BinaryOp, Expr, FunctionId, LogicalOp, Property, Slot, SlotId, SlotKind, Stmt, TargetId,
+    Tdz, UnaryOp,
 };
 
 // Non-writable properties of the global object: a script cannot rebind them.
@@ -703,19 +704,18 @@ impl Lowerer<'_> {
                 Expr::String(literal.value.encode_utf16().collect())
             }
             Expression::TemplateLiteral(template) => self.template(template),
-            Expression::StaticMemberExpression(member)
-                if !member.optional
-                    && matches!(member.property.name.as_str(), "length" | "name") =>
-            {
-                Expr::Get {
-                    object: Box::new(self.expression(&member.object)),
-                    key: Box::new(Expr::String(member.property.name.encode_utf16().collect())),
-                }
+            Expression::StaticMemberExpression(member) if self.is_object_prototype(member) => {
+                Expr::ObjectPrototype
             }
+            Expression::StaticMemberExpression(member) if !member.optional => Expr::Get {
+                object: Box::new(self.expression(&member.object)),
+                key: Box::new(property_name(&member.property.name)),
+            },
             Expression::ComputedMemberExpression(member) if !member.optional => Expr::Get {
                 object: Box::new(self.expression(&member.object)),
                 key: Box::new(self.expression(&member.expression)),
             },
+            Expression::ObjectExpression(object) => self.object_literal(object),
             Expression::Identifier(identifier) => self.read(identifier),
             Expression::UnaryExpression(unary) => self.unary(unary),
             Expression::BinaryExpression(binary) => self.binary(binary),
@@ -747,6 +747,141 @@ impl Lowerer<'_> {
             },
             _ => self.unsupported(expression.span().start, expression_name(expression)),
         }
+    }
+
+    /// `Object.prototype` where the program declares no `Object` of its own. No other use of `Object` is supported.
+    fn is_object_prototype(&self, member: &StaticMemberExpression<'_>) -> bool {
+        !member.optional
+            && member.property.name == "prototype"
+            && member.object.without_parentheses().is_specific_id("Object")
+            && matches!(self.find("Object"), Binding::Missing)
+    }
+
+    /// The entries of an object literal in source order. `__proto__: value` with a name or string key sets the
+    /// prototype; a shorthand or computed `__proto__` is an ordinary property.
+    fn object_literal(&mut self, object: &ObjectExpression<'_>) -> Expr {
+        let mut properties = Vec::with_capacity(object.properties.len());
+        let mut has_proto = false;
+        for property in &object.properties {
+            let property = match property {
+                ObjectPropertyKind::ObjectProperty(property) => property,
+                ObjectPropertyKind::MethodProperty(method) => {
+                    let construct = match method.kind {
+                        ObjectMethodKind::Method => "a method in an object literal",
+                        ObjectMethodKind::Get => "a getter",
+                        ObjectMethodKind::Set => "a setter",
+                    };
+                    self.unsupported(method.span.start, construct);
+                    continue;
+                }
+                ObjectPropertyKind::SpreadProperty(spread) => {
+                    self.unsupported(spread.span.start, "a spread property");
+                    continue;
+                }
+            };
+            let name = property.key.literal_name();
+            if !property.shorthand && property.key.is_specific_literal_name("__proto__") {
+                if has_proto {
+                    self.error(
+                        property.span.start,
+                        "Duplicate __proto__ fields are not allowed in object literals".to_string(),
+                    );
+                }
+                has_proto = true;
+                properties.push(Property::Proto(self.expression(&property.value)));
+                continue;
+            }
+            let (key, value) = match name {
+                Some(name) => {
+                    let key = Expr::String(name.as_js_str().encode_utf16().collect());
+                    let value = match name.as_str() {
+                        Some(name) => self.named_expression(&property.value, name),
+                        None => self.expression(&property.value),
+                    };
+                    (key, value)
+                }
+                None => match property.key.as_expression() {
+                    Some(key) => {
+                        let key = self.expression(key);
+                        if is_anonymous_function(&property.value) {
+                            let value = self.named_expression(&property.value, "");
+                            properties.push(Property::NamedInit { key, value });
+                            continue;
+                        }
+                        (key, self.expression(&property.value))
+                    }
+                    None => {
+                        self.unsupported(property.key.span().start, "a private name");
+                        continue;
+                    }
+                },
+            };
+            properties.push(Property::Init { key, value });
+        }
+        Expr::Object(properties)
+    }
+
+    /// The object and the key of a property reference.
+    fn member(&mut self, member: &MemberExpression<'_>) -> Option<(Expr, Expr)> {
+        match member {
+            MemberExpression::StaticMemberExpression(member) => Some((
+                self.expression(&member.object),
+                property_name(&member.property.name),
+            )),
+            MemberExpression::ComputedMemberExpression(member) => Some((
+                self.expression(&member.object),
+                self.expression(&member.expression),
+            )),
+            MemberExpression::PrivateFieldExpression(field) => {
+                self.unsupported(field.span.start, "property access");
+                None
+            }
+        }
+    }
+
+    /// Stores an operand of a property update in a temporary, so that it is evaluated once; a literal stays as it is.
+    fn evaluate_once(&mut self, operand: Expr, setup: &mut Vec<Expr>) -> Expr {
+        if matches!(operand, Expr::String(_) | Expr::Number(_)) {
+            return operand;
+        }
+        let temp = self.new_slot(SlotKind::Temp, None);
+        setup.push(Expr::Store {
+            slot: temp,
+            value: Box::new(operand),
+            tdz: Tdz::Never,
+        });
+        Expr::Load {
+            slot: temp,
+            tdz: Tdz::Never,
+        }
+    }
+
+    /// `object[key] op= value` and `++object[key]`: evaluates the object and the key once, reads the property, and
+    /// writes what `update` makes of the old value. `result` turns the write into the value of the expression.
+    fn update_property(
+        &mut self,
+        member: &MemberExpression<'_>,
+        update: impl FnOnce(&mut Self, Expr) -> Expr,
+        result: impl FnOnce(&mut Self, Expr) -> Vec<Expr>,
+    ) -> Expr {
+        let Some((object, key)) = self.member(member) else {
+            return Expr::Undefined;
+        };
+        let mut sequence = Vec::new();
+        let object = self.evaluate_once(object, &mut sequence);
+        let key = self.evaluate_once(key, &mut sequence);
+        let old_value = Expr::Get {
+            object: Box::new(object.clone()),
+            key: Box::new(key.clone()),
+        };
+        let value = update(self, old_value);
+        let set = Expr::Set {
+            object: Box::new(object),
+            key: Box::new(key),
+            value: Box::new(value),
+        };
+        sequence.extend(result(self, set));
+        Expr::Sequence(sequence)
     }
 
     /// Lowers the value assigned to `name` in a declaration or an assignment: an anonymous function takes the name.
@@ -981,7 +1116,8 @@ impl Lowerer<'_> {
             UnaryOperator::LogicalNot => UnaryOp::Not,
             UnaryOperator::Typeof => UnaryOp::TypeOf,
             UnaryOperator::Void => UnaryOp::Void,
-            UnaryOperator::BitwiseNot | UnaryOperator::Delete => {
+            UnaryOperator::Delete => return self.delete(unary),
+            UnaryOperator::BitwiseNot => {
                 let operator = format!("the `{}` operator", unary.operator.as_str());
                 return self.unsupported(unary.span.start, &operator);
             }
@@ -992,7 +1128,33 @@ impl Lowerer<'_> {
         }
     }
 
+    /// `delete object[key]` removes a property; deleting any other value than a variable is `true`.
+    fn delete(&mut self, unary: &UnaryExpression<'_>) -> Expr {
+        let argument = unary.argument.without_parentheses();
+        if let Some(member) = argument.as_member_expression()
+            && !member.optional()
+        {
+            let Some((object, key)) = self.member(member) else {
+                return Expr::Undefined;
+            };
+            return Expr::Delete {
+                object: Box::new(object),
+                key: Box::new(key),
+            };
+        }
+        if matches!(argument, Expression::Identifier(_)) {
+            return self.unsupported(unary.span.start, "the `delete` operator on a variable");
+        }
+        Expr::Sequence(vec![self.expression(argument), Expr::Boolean(true)])
+    }
+
     fn binary(&mut self, binary: &BinaryExpression<'_>) -> Expr {
+        if binary.operator == BinaryOperator::In {
+            return Expr::Has {
+                key: Box::new(self.expression(&binary.left)),
+                object: Box::new(self.expression(&binary.right)),
+            };
+        }
         let (op, negate) = match binary.operator {
             BinaryOperator::Addition => (BinaryOp::Add, false),
             BinaryOperator::Subtraction => (BinaryOp::Sub, false),
@@ -1040,6 +1202,9 @@ impl Lowerer<'_> {
                 return self.unsupported(assignment.span.start, &operator);
             }
         };
+        if let Some(member) = assignment.left.as_member_expression() {
+            return self.assign_property(member, op, &assignment.right);
+        }
         let AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left else {
             return self.unsupported(
                 assignment.left.span().start,
@@ -1065,9 +1230,87 @@ impl Lowerer<'_> {
         }
     }
 
+    /// `object[key] = value` evaluates the object, the key and the value in order; a compound assignment reads the
+    /// property between the key and the value.
+    fn assign_property(
+        &mut self,
+        member: &MemberExpression<'_>,
+        op: Option<BinaryOp>,
+        right: &Expression<'_>,
+    ) -> Expr {
+        let Some(op) = op else {
+            let Some((object, key)) = self.member(member) else {
+                self.expression(right);
+                return Expr::Undefined;
+            };
+            return Expr::Set {
+                object: Box::new(object),
+                key: Box::new(key),
+                value: Box::new(self.expression(right)),
+            };
+        };
+        self.update_property(
+            member,
+            |lowerer, old_value| Expr::Binary {
+                op,
+                left: Box::new(old_value),
+                right: Box::new(lowerer.expression(right)),
+            },
+            |_, set| vec![set],
+        )
+    }
+
+    /// `object[key]++` gives the old numeric value through a temporary, `++object[key]` the new one.
+    fn update_member(
+        &mut self,
+        update: &UpdateExpression<'_>,
+        member: &MemberExpression<'_>,
+    ) -> Expr {
+        let op = match update.operator {
+            UpdateOperator::Increment => BinaryOp::Add,
+            UpdateOperator::Decrement => BinaryOp::Sub,
+        };
+        let old = (!update.prefix).then(|| self.new_slot(SlotKind::Temp, None));
+        self.update_property(
+            member,
+            |_, old_value| {
+                let number = Expr::Unary {
+                    op: UnaryOp::ToNumber,
+                    operand: Box::new(old_value),
+                };
+                let number = match old {
+                    Some(slot) => Expr::Store {
+                        slot,
+                        value: Box::new(number),
+                        tdz: Tdz::Never,
+                    },
+                    None => number,
+                };
+                Expr::Binary {
+                    op,
+                    left: Box::new(number),
+                    right: Box::new(Expr::Number(1.0)),
+                }
+            },
+            |_, set| match old {
+                Some(slot) => vec![
+                    set,
+                    Expr::Load {
+                        slot,
+                        tdz: Tdz::Never,
+                    },
+                ],
+                None => vec![set],
+            },
+        )
+    }
+
     fn update(&mut self, update: &UpdateExpression<'_>) -> Expr {
+        if let Some(member) = update.argument.as_member_expression() {
+            return self.update_member(update, member);
+        }
         let SimpleAssignmentTarget::AssignmentTargetIdentifier(target) = &update.argument else {
-            return self.unsupported(update.argument.span().start, "property access");
+            return self.unsupported(update.argument.span().start, "this update target");
         };
         let Some((slot, tdz)) = self.writable_slot(target) else {
             return Expr::Undefined;
@@ -1187,6 +1430,19 @@ impl Lowerer<'_> {
                 .without_parentheses()
                 .is_specific_id("console")
             && matches!(self.find("console"), Binding::Missing)
+    }
+}
+
+fn property_name(name: &str) -> Expr {
+    Expr::String(name.encode_utf16().collect())
+}
+
+/// An expression that `named_expression` would name: an arrow or a function expression without its own name.
+fn is_anonymous_function(expression: &Expression<'_>) -> bool {
+    match expression.without_parentheses() {
+        Expression::FunctionExpression(function) => function.id.is_none(),
+        Expression::ArrowFunctionExpression(_) => true,
+        _ => false,
     }
 }
 
@@ -1626,20 +1882,20 @@ mod tests {
             ("class A {}", "a class declaration"),
             ("throw 1;", "`throw`"),
             ("var t; t`a`;", "a tagged template"),
-            ("var o; o.slice;", "property access"),
             ("var o; o?.length;", "optional chaining"),
-            ("var o; o.length = 1;", "property access"),
-            ("var o; o[0] = 1;", "property access"),
             ("1n;", "a BigInt literal"),
             ("/a/;", "a regular expression literal"),
             ("[1];", "an array literal"),
-            ("({});", "an object literal"),
+            ("({ f() {} });", "a method in an object literal"),
+            ("({ get a() {} });", "a getter"),
+            ("({ set a(v) {} });", "a setter"),
+            ("var o; ({ ...o });", "a spread property"),
+            ("var o; delete o;", "the `delete` operator on a variable"),
             ("async () => 1;", "an async function"),
             ("2 ** 3;", "the `**` operator"),
             ("1 | 2;", "the `|` operator"),
             ("1 << 2;", "the `<<` operator"),
             ("~1;", "the `~` operator"),
-            ("var o; delete o;", "the `delete` operator"),
             ("var x; x **= 2;", "the `**=` operator"),
             ("var x; x ||= 2;", "the `||=` operator"),
             ("var x; x &&= 2;", "the `&&=` operator"),
@@ -1652,9 +1908,6 @@ mod tests {
                 "a call other than `console.log(...)`",
             ),
             ("var a; console.log(...a);", "a spread argument"),
-            ("var o; o.x;", "property access"),
-            ("var o; o.x = 1;", "property access"),
-            ("var o; o.x++;", "property access"),
             ("var a, b; [a] = b;", "destructuring"),
             ("let [a] = 1;", "destructuring"),
             ("this;", "`this`"),
@@ -1690,6 +1943,12 @@ mod tests {
             only_error("x = 1;").2,
             "`x` is not supported yet: it is not declared in this file"
         );
+        for source in ["Object;", "Object.keys;", "Object['prototype'];"] {
+            assert_eq!(
+                only_error(source).2,
+                "`Object` is not supported yet: it is not declared in this file"
+            );
+        }
     }
 
     #[test]
@@ -2175,6 +2434,123 @@ mod tests {
                 3,
                 "cannot assign to `g` because it is a constant".to_owned()
             )]
+        );
+    }
+
+    #[test]
+    fn object_literals_list_their_entries_in_order() {
+        assert_eq!(
+            body(
+                "var p, a = 1; ({}); ({ a, 'b-c': 2, 1.5: 3, [a]: 4, __proto__: p, ['__proto__']: 5 });"
+            ),
+            [
+                "expr (store $1:a 1)",
+                "expr (object)",
+                r#"expr (object ("a" (load $1:a)) ("b-c" 2) ("1.5" 3) ((load $1:a) 4) (__proto__ (load $0:p)) ("__proto__" 5))"#
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shorthand_or_string_proto_key_follows_the_literal_rules() {
+        assert_eq!(
+            body("var __proto__; ({ __proto__ }); ({ '__proto__': 1 });"),
+            [
+                r#"expr (object ("__proto__" (load $0:__proto__)))"#,
+                "expr (object (__proto__ 1))"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_function_in_an_object_literal_takes_the_key_as_its_name() {
+        let program = lower("({ f: () => 1, 'g h': function () {}, 2: () => 2, ['k']: () => 3 });")
+            .expect("lowers");
+        let names: Vec<&str> = program
+            .functions
+            .iter()
+            .map(|function| function.name.as_str())
+            .collect();
+
+        assert_eq!(names, ["f", "g h", "2", ""]);
+    }
+
+    #[test]
+    fn an_anonymous_function_under_a_computed_key_is_named_at_run_time() {
+        assert_eq!(
+            body("var k; ({ [k]: () => 1, ['m']: function g() {}, [k]: 2 });")[0],
+            r#"expr (object (named (load $0:k) (function #0)) ("m" (function #1)) ((load $0:k) 2))"#
+        );
+    }
+
+    #[test]
+    fn a_second_proto_entry_in_an_object_literal_is_an_error() {
+        assert_eq!(
+            messages(
+                "var __proto__; ({ __proto__: null, ['__proto__']: 1, __proto__, '__proto__': null });"
+            ),
+            [(
+                1,
+                65,
+                "Duplicate __proto__ fields are not allowed in object literals".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn property_reads_writes_deletes_and_in_lower_to_their_own_expressions() {
+        assert_eq!(
+            body(
+                "var o, k; o.x; o[k]; o.x = 1; o[k] = 2; delete o.x; delete o[k]; delete 1; k in o;"
+            ),
+            [
+                r#"expr (get (load $0:o) "x")"#,
+                "expr (get (load $0:o) (load $1:k))",
+                r#"expr (set (load $0:o) "x" 1)"#,
+                "expr (set (load $0:o) (load $1:k) 2)",
+                r#"expr (delete (load $0:o) "x")"#,
+                "expr (delete (load $0:o) (load $1:k))",
+                "expr (sequence 1 true)",
+                "expr (in (load $1:k) (load $0:o))"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_compound_assignment_to_a_property_evaluates_object_and_key_once() {
+        assert_eq!(
+            body("var o, k; o.x += 1; o[k] *= 2;"),
+            [
+                r#"expr (sequence (store $2 (load $0:o)) (set (load $2) "x" (add (get (load $2) "x") 1)))"#,
+                "expr (sequence (store $3 (load $0:o)) (store $4 (load $1:k)) \
+                 (set (load $3) (load $4) (mul (get (load $3) (load $4)) 2)))"
+            ]
+        );
+    }
+
+    #[test]
+    fn updating_a_property_stores_the_numeric_value_plus_or_minus_one() {
+        assert_eq!(
+            body("var o; ++o.x; o.y--;"),
+            [
+                r#"expr (sequence (store $1 (load $0:o)) (set (load $1) "x" (add (to-number (get (load $1) "x")) 1)))"#,
+                r#"expr (sequence (store $3 (load $0:o)) (set (load $3) "y" (sub (store $2 (to-number (get (load $3) "y"))) 1)) (load $2))"#
+            ]
+        );
+    }
+
+    #[test]
+    fn object_prototype_is_its_own_expression_unless_object_is_declared() {
+        assert_eq!(
+            body("Object.prototype; Object.prototype.x = 1;"),
+            [
+                "expr object-prototype",
+                r#"expr (set object-prototype "x" 1)"#
+            ]
+        );
+        assert_eq!(
+            body("var Object; Object.prototype;"),
+            [r#"expr (get (load $0:Object) "prototype")"#]
         );
     }
 }

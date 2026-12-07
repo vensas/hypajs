@@ -49,7 +49,7 @@ impl TypeOf {
     }
 }
 
-/// ECMAScript ToNumber. A heap object converts to NaN: the text of a function or `[object Object]` is no number.
+/// ECMAScript ToNumber. An object converts to NaN: the text of a function or `[object Object]` is no number.
 pub fn to_number(value: Value) -> f64 {
     match value.kind() {
         Kind::String(string) => string_to_number(&string.to_string_lossy()),
@@ -61,7 +61,7 @@ pub fn to_number(value: Value) -> f64 {
     }
 }
 
-/// ECMAScript ToBoolean. Heap kinds do not exist yet, so a heap pointer converts to `true`.
+/// ECMAScript ToBoolean. Every object converts to `true`.
 pub fn to_boolean(value: Value) -> bool {
     match value.kind() {
         Kind::Undefined | Kind::Null => false,
@@ -73,8 +73,8 @@ pub fn to_boolean(value: Value) -> bool {
     }
 }
 
-/// ECMAScript ToString. A function converts to its source text; any other heap object converts as a plain object
-/// does.
+/// ECMAScript ToString. A function converts to its source text and any other object to `[object Object]`; an
+/// object's own `toString` is not called yet.
 pub fn to_string(value: Value) -> JsString {
     match value.kind() {
         Kind::String(string) => string,
@@ -107,10 +107,10 @@ pub fn type_of(value: Value) -> TypeOf {
 mod tests {
     use super::*;
     use crate::function::Function;
-    use crate::object::{ObjectHeader, ObjectKind};
+    use crate::object::Object;
 
     fn heap_value() -> Value {
-        Value::from_object(Box::leak(Box::new(ObjectHeader::new(ObjectKind::Object))))
+        Object::new().as_value()
     }
 
     unsafe extern "C" fn no_code(_: Value, _: *const Value, _: usize) -> Value {
@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn heap_pointer_converts_as_an_opaque_object() {
+    fn an_object_converts_as_a_plain_object() {
         let value = heap_value();
 
         assert!(to_number(value).is_nan());

@@ -1,6 +1,8 @@
 use std::fmt::Write;
 
 use crate::convert::{to_number, to_string};
+use crate::function::Function;
+use crate::object::{ObjectHeader, PropertyKey, function_prototype, object_prototype};
 use crate::parse::{parse_float, parse_int};
 use crate::string::JsString;
 use crate::value::{Kind, Value};
@@ -58,32 +60,283 @@ pub fn number_to_string(number: f64) -> String {
 
 const PERCENT: u16 = b'%' as u16;
 
-/// The text Node's `util.inspect` gives for a value. Unlike ToString, negative zero prints as `-0`, and strings are
-/// quoted.
+/// The depth to which `console.log` prints nested objects, as Node's `util.inspect` does by default.
+const DEFAULT_DEPTH: isize = 2;
+/// The depth of `%o`.
+const DEPTH_OF_O: isize = 4;
+/// The width within which `util.inspect` keeps an object on one line.
+const BREAK_LENGTH: usize = 80;
+/// `util.inspect` puts an object on one line only when it nests objects less than this many levels deep.
+const COMPACT: usize = 3;
+/// A string longer than this, and too long for the line, prints as one quoted part per line.
+const MIN_LINE_WIDTH: usize = 16;
+
+/// The text Node's `util.inspect` gives for a value. Unlike ToString, negative zero prints as `-0`, strings are
+/// quoted, and objects list their properties.
 pub fn inspect(value: Value) -> String {
-    String::from_utf16_lossy(&inspect_units(value))
+    String::from_utf16_lossy(&inspect_units(value, DEFAULT_DEPTH))
 }
 
-fn inspect_units(value: Value) -> Vec<u16> {
-    let text = match value.kind() {
-        Kind::Undefined => "undefined".to_owned(),
-        Kind::Null => "null".to_owned(),
-        Kind::Boolean(value) => value.to_string(),
-        Kind::Int32(value) => value.to_string(),
-        Kind::Double(value) => format_number(value),
-        Kind::String(string) => return inspect_string(string),
-        Kind::HeapPointer(_) => match value.as_function() {
-            Some(function) if function.name().is_empty() => "[Function (anonymous)]".to_owned(),
-            Some(function) => {
-                let mut units: Vec<u16> = "[Function: ".encode_utf16().collect();
-                units.extend(function.name().code_units());
-                units.push(u16::from(b']'));
-                return units;
-            }
-            None => "[object]".to_owned(),
-        },
-    };
+fn inspect_units(value: Value, depth: isize) -> Vec<u16> {
+    Inspector::new(depth).value(value, 0)
+}
+
+fn utf16(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
+}
+
+/// Node's `util.inspect` with `compact: 3` and `breakLength: 80`: it prints nested objects down to `depth`, numbers
+/// the objects that contain themselves and breaks an object over several lines when it does not fit on one.
+struct Inspector {
+    depth: isize,
+    indentation: usize,
+    /// The depth of the object printed last, to see how deeply an object nests others.
+    current_depth: usize,
+    /// The objects being printed, outermost first.
+    seen: Vec<&'static ObjectHeader>,
+    /// The objects found inside themselves; `[Circular *n]` names the one at `n - 1`.
+    circular: Vec<&'static ObjectHeader>,
+}
+
+impl Inspector {
+    fn new(depth: isize) -> Inspector {
+        Inspector {
+            depth,
+            indentation: 0,
+            current_depth: 0,
+            seen: Vec::new(),
+            circular: Vec::new(),
+        }
+    }
+
+    fn value(&mut self, value: Value, recurse: usize) -> Vec<u16> {
+        let Some(object) = value.as_object() else {
+            return self.primitive(value);
+        };
+        if self.seen.iter().any(|&seen| std::ptr::eq(seen, object)) {
+            let index = self.circular_index(object);
+            return utf16(&format!("[Circular *{index}]"));
+        }
+        self.object(object, recurse)
+    }
+
+    fn circular_index(&mut self, object: &'static ObjectHeader) -> usize {
+        match self
+            .circular
+            .iter()
+            .position(|&found| std::ptr::eq(found, object))
+        {
+            Some(position) => position + 1,
+            None => {
+                self.circular.push(object);
+                self.circular.len()
+            }
+        }
+    }
+
+    fn primitive(&self, value: Value) -> Vec<u16> {
+        let text = match value.kind() {
+            Kind::Undefined => "undefined".to_owned(),
+            Kind::Null => "null".to_owned(),
+            Kind::Boolean(value) => value.to_string(),
+            Kind::Int32(value) => value.to_string(),
+            Kind::Double(value) => format_number(value),
+            Kind::String(string) => return self.string(string),
+            Kind::HeapPointer(_) => unreachable!("objects are printed by `object`"),
+        };
+        utf16(&text)
+    }
+
+    /// A long string with line breaks prints as one quoted part per line, joined with `+`.
+    fn string(&self, string: JsString) -> Vec<u16> {
+        let units: Vec<u16> = string.code_units().collect();
+        if units.len() <= MIN_LINE_WIDTH || units.len() + self.indentation + 4 <= BREAK_LENGTH {
+            return quote(&units);
+        }
+        let mut lines: Vec<&[u16]> = Vec::new();
+        let mut rest = units.as_slice();
+        while let Some(end) = rest.iter().position(|&unit| unit == u16::from(b'\n')) {
+            if end + 1 == rest.len() {
+                break;
+            }
+            let (line, after) = rest.split_at(end + 1);
+            lines.push(line);
+            rest = after;
+        }
+        lines.push(rest);
+        let separator = utf16(&format!(" +\n{}", " ".repeat(self.indentation + 2)));
+        lines
+            .into_iter()
+            .map(quote)
+            .collect::<Vec<_>>()
+            .join(separator.as_slice())
+    }
+
+    fn object(&mut self, object: &'static ObjectHeader, recurse: usize) -> Vec<u16> {
+        let entries = object.own_properties();
+        let constructor = constructor_name(object);
+        let mut base = Vec::new();
+        let open = match object.as_function() {
+            Some(function) => {
+                base = function_base(function, constructor.as_deref());
+                if entries.is_empty() {
+                    return base;
+                }
+                utf16("{")
+            }
+            None => {
+                let mut open = match &constructor {
+                    Some(name) if name == &utf16("Object") => Vec::new(),
+                    Some(name) => [name.as_slice(), &utf16(" ")].concat(),
+                    None => utf16("[Object: null prototype] "),
+                };
+                open.push(u16::from(b'{'));
+                if entries.is_empty() {
+                    open.push(u16::from(b'}'));
+                    return open;
+                }
+                open
+            }
+        };
+        if recurse as isize > self.depth {
+            return match constructor {
+                Some(name) => [utf16("["), name, utf16("]")].concat(),
+                None => utf16("[Object: null prototype]"),
+            };
+        }
+        let recurse = recurse + 1;
+        self.seen.push(object);
+        self.current_depth = recurse;
+        let output: Vec<Vec<u16>> = entries
+            .into_iter()
+            .map(|(key, value)| self.property(key, value, recurse))
+            .collect();
+        self.seen.pop();
+        if let Some(position) = self
+            .circular
+            .iter()
+            .position(|&found| std::ptr::eq(found, object))
+        {
+            let reference = utf16(&format!("<ref *{}>", position + 1));
+            base = if base.is_empty() {
+                reference
+            } else {
+                [reference, utf16(" "), base].concat()
+            };
+        }
+        self.reduce(&output, &base, &open, recurse)
+    }
+
+    fn property(&mut self, key: PropertyKey, value: Value, recurse: usize) -> Vec<u16> {
+        self.indentation += 2;
+        let text = self.value(value, recurse);
+        self.indentation -= 2;
+        let key = key.string();
+        let name = if key.eq_ascii("__proto__") {
+            utf16("['__proto__']")
+        } else if is_identifier(key) {
+            key.code_units().collect()
+        } else {
+            quote(&key.code_units().collect::<Vec<_>>())
+        };
+        [name, utf16(": "), text].concat()
+    }
+
+    /// Node's `reduceToSingleString`: one line when the object nests few levels and the entries fit, otherwise one
+    /// entry per line.
+    fn reduce(&self, output: &[Vec<u16>], base: &[u16], open: &[u16], recurse: usize) -> Vec<u16> {
+        let mut text = base.to_vec();
+        if !base.is_empty() {
+            text.push(u16::from(b' '));
+        }
+        text.extend_from_slice(open);
+        if self.current_depth.saturating_sub(recurse) < COMPACT {
+            let start = output.len() + self.indentation + open.len() + base.len() + 10;
+            if is_below_break_length(output, start, base) {
+                let joined = output.join(utf16(", ").as_slice());
+                if !joined.contains(&u16::from(b'\n')) {
+                    text.push(u16::from(b' '));
+                    text.extend(joined);
+                    text.extend(utf16(" }"));
+                    return text;
+                }
+            }
+        }
+        let indentation = format!("\n{}", " ".repeat(self.indentation));
+        text.extend(utf16(&format!("{indentation}  ")));
+        text.extend(output.join(utf16(&format!(",{indentation}  ")).as_slice()));
+        text.extend(utf16(&format!("{indentation}}}")));
+        text
+    }
+}
+
+fn is_below_break_length(output: &[Vec<u16>], start: usize, base: &[u16]) -> bool {
+    let mut total = output.len() + start;
+    if total + output.len() > BREAK_LENGTH {
+        return false;
+    }
+    for entry in output {
+        total += entry.len();
+        if total > BREAK_LENGTH {
+            return false;
+        }
+    }
+    !base.contains(&u16::from(b'\n'))
+}
+
+/// A key `util.inspect` prints without quotes.
+fn is_identifier(key: JsString) -> bool {
+    let is_start =
+        |unit: u16| unit == u16::from(b'_') || (unit < 0x80 && (unit as u8).is_ascii_alphabetic());
+    let mut units = key.code_units();
+    units.next().is_some_and(is_start)
+        && units.all(|unit| is_start(unit) || (unit < 0x80 && (unit as u8).is_ascii_digit()))
+}
+
+/// `[Function: name]`, marked when the prototype is `null` and followed by the constructor name when the chain does
+/// not reach `Function.prototype`, as Node prints it.
+fn function_base(function: &Function, constructor: Option<&[u16]>) -> Vec<u16> {
+    let mut base = utf16("[Function");
+    if constructor.is_none() {
+        base.extend(utf16(" (null prototype)"));
+    }
+    if function.name().is_empty() {
+        base.extend(utf16(" (anonymous)]"));
+    } else {
+        base.extend(utf16(": "));
+        base.extend(function.name().code_units());
+        base.push(u16::from(b']'));
+    }
+    if let Some(name) = constructor.filter(|&name| name != utf16("Function").as_slice()) {
+        base.push(u16::from(b' '));
+        base.extend_from_slice(name);
+    }
+    base
+}
+
+/// The name of the constructor `util.inspect` shows in front of an object: `Object` or `Function` when the
+/// prototype chain reaches `Object.prototype` or `Function.prototype`, `None` for an object whose prototype is
+/// `null`. A chain that ends in `null` further up shows its first prototype as Node does.
+fn constructor_name(object: &'static ObjectHeader) -> Option<Vec<u16>> {
+    let mut current = Some(object);
+    let mut first_prototype = None;
+    while let Some(link) = current {
+        if !std::ptr::eq(link, object) {
+            if std::ptr::eq(link, object_prototype()) {
+                return Some(utf16("Object"));
+            }
+            if std::ptr::eq(link, function_prototype()) {
+                return Some(utf16("Function"));
+            }
+        }
+        current = link.prototype();
+        first_prototype.get_or_insert(current);
+    }
+    let first = first_prototype.flatten()?;
+    let mut name = utf16("Object <");
+    name.extend(Inspector::new(-1).value(first.as_value(), 0));
+    name.push(u16::from(b'>'));
+    Some(name)
 }
 
 fn format_number(number: f64) -> String {
@@ -123,19 +376,18 @@ fn push_escaped(quoted: &mut Vec<u16>, units: &[u16], escape: impl Fn(u16) -> Op
 
 /// A string quoted as `util.inspect` quotes it: in single quotes, unless the text contains one and lacks double
 /// quotes (then double quotes) or lacks backticks and `${` (then backticks).
-fn inspect_string(string: JsString) -> Vec<u16> {
-    let units: Vec<u16> = string.code_units().collect();
-    let quote = if !contains(&units, "'") {
+fn quote(units: &[u16]) -> Vec<u16> {
+    let quote = if !contains(units, "'") {
         b'\''
-    } else if !contains(&units, "\"") {
+    } else if !contains(units, "\"") {
         b'"'
-    } else if !contains(&units, "`") && !contains(&units, "${") {
+    } else if !contains(units, "`") && !contains(units, "${") {
         b'`'
     } else {
         b'\''
     };
     let mut quoted = vec![u16::from(quote)];
-    push_escaped(&mut quoted, &units, |unit| match unit {
+    push_escaped(&mut quoted, units, |unit| match unit {
         0x08 => Some("\\b".to_owned()),
         0x09 => Some("\\t".to_owned()),
         0x0A => Some("\\n".to_owned()),
@@ -151,24 +403,60 @@ fn inspect_string(string: JsString) -> Vec<u16> {
     quoted
 }
 
-/// `JSON.stringify` of a primitive value or a function, where `undefined` and a function give `undefined`.
+/// `JSON.stringify` as `%j` prints it: `undefined` for `undefined` and a function, and `[Circular]` for an object
+/// that contains itself.
 fn json(value: Value) -> Vec<u16> {
-    if value.as_function().is_some() {
-        return "undefined".encode_utf16().collect();
+    match json_value(value, &mut Vec::new()) {
+        Ok(Some(text)) => text,
+        Ok(None) => utf16("undefined"),
+        Err(Circular) => utf16("[Circular]"),
     }
-    let string = match value.kind() {
-        Kind::String(string) => string,
+}
+
+struct Circular;
+
+/// The JSON text of a value, `None` for a value JSON leaves out.
+fn json_value(
+    value: Value,
+    stack: &mut Vec<&'static ObjectHeader>,
+) -> Result<Option<Vec<u16>>, Circular> {
+    if let Some(object) = value.as_object() {
+        if object.as_function().is_some() {
+            return Ok(None);
+        }
+        if stack.iter().any(|&outer| std::ptr::eq(outer, object)) {
+            return Err(Circular);
+        }
+        stack.push(object);
+        let mut members = Vec::new();
+        for (key, value) in object.own_properties() {
+            if let Some(text) = json_value(value, stack)? {
+                members.push([json_string(key.string()), utf16(":"), text].concat());
+            }
+        }
+        stack.pop();
+        return Ok(Some(
+            [utf16("{"), members.join(utf16(",").as_slice()), utf16("}")].concat(),
+        ));
+    }
+    Ok(Some(match value.kind() {
+        Kind::Undefined => return Ok(None),
+        Kind::String(string) => json_string(string),
         Kind::Int32(_) | Kind::Double(_) => {
             let number = to_number(value);
-            let text = if number.is_finite() {
-                number_to_string(number)
+            if number.is_finite() {
+                utf16(&number_to_string(number))
             } else {
-                "null".to_owned()
-            };
-            return text.encode_utf16().collect();
+                utf16("null")
+            }
         }
-        _ => return inspect_units(value),
-    };
+        Kind::Null => utf16("null"),
+        Kind::Boolean(value) => utf16(&value.to_string()),
+        Kind::HeapPointer(_) => unreachable!("objects are handled above"),
+    }))
+}
+
+fn json_string(string: JsString) -> Vec<u16> {
     let units: Vec<u16> = string.code_units().collect();
     let mut quoted = vec![u16::from(b'"')];
     push_escaped(&mut quoted, &units, |unit| match unit {
@@ -198,13 +486,15 @@ fn format_specifier(specifier: u16, value: Value) -> Option<Vec<u16>> {
             Kind::HeapPointer(_) if value.as_function().is_some() => {
                 to_string(value).code_units().collect()
             }
-            _ => inspect_units(value),
+            Kind::HeapPointer(_) => inspect_units(value, 0),
+            _ => inspect_units(value, DEFAULT_DEPTH),
         },
         b'd' => number(to_number(value)),
         b'i' => number(parse_int(&text(value))),
         b'f' => number(parse_float(&text(value))),
         b'j' => json(value),
-        b'o' | b'O' => inspect_units(value),
+        b'o' => inspect_units(value, DEPTH_OF_O),
+        b'O' => inspect_units(value, DEFAULT_DEPTH),
         b'c' => Vec::new(),
         _ => return None,
     })
@@ -251,7 +541,7 @@ pub fn console_log_line(values: &[Value]) -> String {
         }
         match value.kind() {
             Kind::String(string) => line.extend(string.code_units()),
-            _ => line.extend(inspect_units(value)),
+            _ => line.extend(inspect_units(value, DEFAULT_DEPTH)),
         }
         separate = true;
     }
@@ -514,6 +804,204 @@ mod tests {
         assert_eq!(
             console_log_line(&[string("%o %O"), anonymous, anonymous]),
             "[Function (anonymous)] [Function (anonymous)]\n"
+        );
+    }
+
+    fn object(entries: &[(&str, Value)]) -> Value {
+        let object = crate::object::Object::new().header();
+        for &(key, value) in entries {
+            object.define(PropertyKey::new(JsString::new(key)), value);
+        }
+        object.as_value()
+    }
+
+    fn set(target: Value, key: &str, value: Value) {
+        crate::ops::set_property(target, string(key), value).unwrap();
+    }
+
+    #[test]
+    fn an_object_prints_its_properties_on_one_line() {
+        let inner = object(&[("b", string("x")), ("c", Value::from_f64(-0.0))]);
+        let outer = object(&[("1", Value::TRUE), ("a", inner), ("e", object(&[]))]);
+
+        assert_eq!(inspect(object(&[])), "{}");
+        assert_eq!(inspect(outer), "{ '1': true, a: { b: 'x', c: -0 }, e: {} }");
+    }
+
+    #[test]
+    fn keys_print_bare_only_when_they_are_simple_identifiers() {
+        let value = object(&[
+            ("_x9", Value::NULL),
+            ("$y", Value::NULL),
+            ("a-b", Value::NULL),
+            ("\u{e9}", Value::NULL),
+            ("it's", Value::NULL),
+            ("", Value::NULL),
+            ("__proto__", Value::NULL),
+        ]);
+
+        assert_eq!(
+            inspect(value),
+            "{\n  _x9: null,\n  '$y': null,\n  'a-b': null,\n  '\u{e9}': null,\n  \"it's\": null,\n  '': null,\n  \
+             ['__proto__']: null\n}"
+        );
+    }
+
+    #[test]
+    fn objects_deeper_than_two_levels_print_as_their_kind() {
+        let deep = object(&[("d", Value::from_i32(1))]);
+        let value = object(&[(
+            "a",
+            object(&[("b", object(&[("c", deep), ("e", object(&[]))]))]),
+        )]);
+
+        assert_eq!(inspect(value), "{ a: { b: { c: [Object], e: {} } } }");
+    }
+
+    #[test]
+    fn an_object_that_does_not_fit_breaks_into_one_entry_per_line() {
+        let fits = object(&[
+            ("aaaaaaaaaaaaaaaaaaaa", Value::from_i32(1)),
+            ("bbbbbbbbbbbbbbbbbbbb", Value::from_i32(2)),
+            ("cccccccccccccc", Value::from_i32(3)),
+        ]);
+        let too_long = object(&[
+            ("aaaaaaaaaaaaaaaaaaaa", Value::from_i32(1)),
+            ("bbbbbbbbbbbbbbbbbbbb", Value::from_i32(2)),
+            ("ccccccccccccccc", Value::from_i32(3)),
+        ]);
+
+        assert_eq!(
+            inspect(fits),
+            "{ aaaaaaaaaaaaaaaaaaaa: 1, bbbbbbbbbbbbbbbbbbbb: 2, cccccccccccccc: 3 }"
+        );
+        assert_eq!(
+            inspect(too_long),
+            "{\n  aaaaaaaaaaaaaaaaaaaa: 1,\n  bbbbbbbbbbbbbbbbbbbb: 2,\n  ccccccccccccccc: 3\n}"
+        );
+        assert_eq!(
+            inspect(object(&[("a", too_long)])),
+            "{\n  a: {\n    aaaaaaaaaaaaaaaaaaaa: 1,\n    bbbbbbbbbbbbbbbbbbbb: 2,\n    ccccccccccccccc: 3\n  }\n}"
+        );
+    }
+
+    #[test]
+    fn a_long_string_with_line_breaks_prints_one_part_per_line() {
+        let text = format!("{}\n{}\nc", "a".repeat(40), "b".repeat(40));
+        let value = object(&[("s", string(&text))]);
+
+        assert_eq!(
+            inspect(value),
+            format!(
+                "{{\n  s: '{}\\n' +\n    '{}\\n' +\n    'c'\n}}",
+                "a".repeat(40),
+                "b".repeat(40)
+            )
+        );
+    }
+
+    #[test]
+    fn an_object_inside_itself_prints_as_a_numbered_reference() {
+        let first = object(&[("x", Value::from_i32(1))]);
+        set(first, "self", first);
+        let second = object(&[]);
+        let third = object(&[("a", second)]);
+        set(second, "b", third);
+
+        assert_eq!(inspect(first), "<ref *1> { x: 1, self: [Circular *1] }");
+        assert_eq!(inspect(third), "<ref *1> { a: { b: [Circular *1] } }");
+    }
+
+    #[test]
+    fn the_prototype_decides_the_prefix() {
+        let null_prototype = crate::object::Object::with_prototype(None).header();
+        let inherited = object(&[("a", Value::from_i32(1))]);
+        let child = object(&[("b", Value::from_i32(2))]);
+        set(child, "__proto__", inherited);
+        let orphan = object(&[]);
+        set(orphan, "__proto__", null_prototype.as_value());
+
+        assert_eq!(
+            inspect(null_prototype.as_value()),
+            "[Object: null prototype] {}"
+        );
+        null_prototype.define(PropertyKey::new(JsString::new("b")), Value::from_i32(2));
+        assert_eq!(
+            inspect(null_prototype.as_value()),
+            "[Object: null prototype] { b: 2 }"
+        );
+        assert_eq!(inspect(child), "{ b: 2 }");
+        assert_eq!(
+            inspect(object_prototype().as_value()),
+            "[Object: null prototype] {}"
+        );
+        assert_eq!(
+            inspect(object(&[
+                ("o", null_prototype.as_value()),
+                (
+                    "d",
+                    object(&[("e", object(&[("f", null_prototype.as_value())]))])
+                )
+            ])),
+            "{\n  o: [Object: null prototype] { b: 2 },\n  d: { e: { f: [Object: null prototype] } }\n}"
+        );
+        assert_eq!(inspect(orphan), "Object <[Object: null prototype]> {}");
+        let empty_null = crate::object::Object::with_prototype(None).header();
+        let orphan = object(&[]);
+        set(orphan, "__proto__", empty_null.as_value());
+        assert_eq!(inspect(orphan), "Object <[Object: null prototype] {}> {}");
+    }
+
+    #[test]
+    fn a_function_with_properties_lists_them_after_its_name() {
+        let named = function("f", "function f() {}");
+        set(named, "x", Value::from_i32(1));
+
+        assert_eq!(inspect(named), "[Function: f] { x: 1 }");
+        assert_eq!(
+            inspect(object(&[("f", named)])),
+            "{ f: [Function: f] { x: 1 } }"
+        );
+        let prototype_is_function = object(&[]);
+        set(prototype_is_function, "__proto__", named);
+        assert_eq!(inspect(prototype_is_function), "Function {}");
+    }
+
+    #[test]
+    fn a_function_shows_a_prototype_other_than_function_prototype() {
+        let orphan = function("g", "function g() {}");
+        set(orphan, "__proto__", Value::NULL);
+        let anonymous = function("", "() => 1");
+        set(anonymous, "__proto__", object(&[]));
+
+        assert_eq!(inspect(orphan), "[Function (null prototype): g]");
+        assert_eq!(inspect(anonymous), "[Function (anonymous)] Object");
+    }
+
+    #[test]
+    fn format_specifiers_print_objects_like_node() {
+        let value = object(&[
+            ("a", Value::from_i32(1)),
+            ("b", object(&[("c", string("x\""))])),
+            ("u", Value::UNDEFINED),
+            ("f", function("f", "function f() {}")),
+        ]);
+        let circular = object(&[]);
+        set(circular, "self", circular);
+
+        assert_eq!(
+            console_log_line(&[string("%s|%j|%O|%d"), value, value, value, value]),
+            "{ a: 1, b: [Object], u: undefined, f: [Function: f] }|{\"a\":1,\"b\":{\"c\":\"x\\\"\"}}|\
+             { a: 1, b: { c: 'x\"' }, u: undefined, f: [Function: f] }|NaN\n"
+        );
+        assert_eq!(console_log_line(&[string("%j"), circular]), "[Circular]\n");
+        let deep = object(&[(
+            "a",
+            object(&[("b", object(&[("c", object(&[("d", object(&[]))]))]))]),
+        )]);
+        assert_eq!(
+            console_log_line(&[string("%o"), deep]),
+            "{\n  a: { b: { c: { d: {} } } }\n}\n"
         );
     }
 }
