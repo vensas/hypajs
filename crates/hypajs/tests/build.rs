@@ -60,7 +60,11 @@ fn console_log_of_one_plus_two_prints_three() {
 
 #[test]
 fn a_tdz_access_is_an_uncaught_reference_error() {
-    for (program, name) in [("tdz-load.js", "early"), ("tdz-store.js", "late")] {
+    for (program, name) in [
+        ("tdz-load.js", "early"),
+        ("tdz-store.js", "late"),
+        ("tdz-in-loop.js", "inLoop"),
+    ] {
         let output = build_and_run("tdz", &Path::new(PROGRAMS).join(program));
 
         assert_eq!(output.status.code(), Some(1), "{program}");

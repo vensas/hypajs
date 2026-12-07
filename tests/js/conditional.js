@@ -1,0 +1,10 @@
+let n = 5;
+console.log(n > 3 ? "big" : "small");
+console.log(n > 9 ? "big" : "small");
+console.log(n ? 1 : 2, 0 ? 1 : 2, "" ? "yes" : "no", null ? "yes" : "no");
+console.log(n > 9 ? "a" : n > 4 ? "b" : "c");
+let side = 0;
+let picked = n ? (side += 1) : (side += 100);
+console.log(picked, side);
+console.log(typeof (n ? "s" : 1), typeof (0 ? "s" : 1));
+console.log((n ? 1 : 2) + (n ? 10 : 20));
