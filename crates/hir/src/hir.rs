@@ -34,10 +34,38 @@ pub enum SlotKind {
     Temp,
 }
 
+/// A statement that `break` or `continue` can jump to: a loop, or a labeled block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TargetId(pub u32);
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
-    Init { slot: SlotId, value: Expr },
+    Init {
+        slot: SlotId,
+        value: Expr,
+    },
     Expr(Expr),
+    /// `break` to `target` leaves the block.
+    Block {
+        target: Option<TargetId>,
+        body: Vec<Stmt>,
+    },
+    If {
+        test: Expr,
+        consequent: Vec<Stmt>,
+        alternate: Vec<Stmt>,
+    },
+    /// Runs `body` while `test` holds (forever without a test), and `update` after each run of the body. With
+    /// `test_first` false the body runs once before the first test. `continue` to `target` jumps to the update.
+    Loop {
+        target: TargetId,
+        test: Option<Expr>,
+        update: Option<Expr>,
+        body: Vec<Stmt>,
+        test_first: bool,
+    },
+    Break(TargetId),
+    Continue(TargetId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +102,18 @@ pub enum Expr {
         object: Box<Expr>,
         key: Box<Expr>,
     },
+    /// `test ? consequent : alternate`; only the chosen branch is evaluated.
+    Conditional {
+        test: Box<Expr>,
+        consequent: Box<Expr>,
+        alternate: Box<Expr>,
+    },
+    /// Evaluates `right` only when `left` does not decide the result; the value is the operand that decided it.
+    Logical {
+        op: LogicalOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
     /// Evaluates every expression in order; the value is the last one's.
     Sequence(Vec<Expr>),
     ConsoleLog(Vec<Expr>),
@@ -102,4 +142,11 @@ pub enum BinaryOp {
     Le,
     Gt,
     Ge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogicalOp {
+    And,
+    Or,
+    Nullish,
 }

@@ -1,0 +1,20 @@
+slots
+  $0 let a
+  $1 var hoisted
+  $2 let a
+  $3 let i
+  $4 temp
+  $5 let fresh
+body
+  init $0:a 1
+  block
+    expr (console.log (load-tdz $2:a))
+    init $2:a 2
+    block
+      expr (store $1:hoisted (load $2:a))
+  block
+    init $3:i 0
+    loop #0 while (lt (load $3:i) 2) update (sequence (store $4 (to-number (load $3:i))) (store $3:i (add (load $4) 1)) (load $4))
+      init $5:fresh undefined
+      expr (store $5:fresh (load $3:i))
+  expr (console.log (load $0:a) (load $1:hoisted))

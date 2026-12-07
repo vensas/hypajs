@@ -1,0 +1,4 @@
+block-redeclaration.js:3:7: error: `a` has already been declared
+block-redeclaration.js:7:7: error: `b` has already been declared
+block-redeclaration.js:11:7: error: `c` has already been declared
+block-redeclaration.js:16:5: error: `d` has already been declared

@@ -1,6 +1,6 @@
 use std::fmt::{self, Display, Formatter};
 
-use crate::hir::{BinaryOp, Expr, Program, SlotId, SlotKind, Stmt, UnaryOp};
+use crate::hir::{BinaryOp, Expr, LogicalOp, Program, SlotId, SlotKind, Stmt, UnaryOp};
 
 impl Display for Program {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -19,19 +19,74 @@ impl Display for Program {
             writeln!(f)?;
         }
         writeln!(f, "body")?;
-        for stmt in &self.body {
-            match stmt {
-                Stmt::Init { slot, value } => {
-                    writeln!(f, "  init {} {}", self.slot_ref(*slot), self.expr(value))?
-                }
-                Stmt::Expr(value) => writeln!(f, "  expr {}", self.expr(value))?,
-            }
-        }
-        Ok(())
+        self.write_statements(f, &self.body, 1)
     }
 }
 
 impl Program {
+    fn write_statements(&self, f: &mut Formatter<'_>, body: &[Stmt], depth: usize) -> fmt::Result {
+        for stmt in body {
+            self.write_statement(f, stmt, depth)?;
+        }
+        Ok(())
+    }
+
+    fn write_statement(&self, f: &mut Formatter<'_>, stmt: &Stmt, depth: usize) -> fmt::Result {
+        let indent = "  ".repeat(depth);
+        match stmt {
+            Stmt::Init { slot, value } => {
+                writeln!(
+                    f,
+                    "{indent}init {} {}",
+                    self.slot_ref(*slot),
+                    self.expr(value)
+                )
+            }
+            Stmt::Expr(value) => writeln!(f, "{indent}expr {}", self.expr(value)),
+            Stmt::Block { target, body } => {
+                write!(f, "{indent}block")?;
+                if let Some(target) = target {
+                    write!(f, " #{}", target.0)?;
+                }
+                writeln!(f)?;
+                self.write_statements(f, body, depth + 1)
+            }
+            Stmt::If {
+                test,
+                consequent,
+                alternate,
+            } => {
+                writeln!(f, "{indent}if {}", self.expr(test))?;
+                self.write_statements(f, consequent, depth + 1)?;
+                if !alternate.is_empty() {
+                    writeln!(f, "{indent}else")?;
+                    self.write_statements(f, alternate, depth + 1)?;
+                }
+                Ok(())
+            }
+            Stmt::Loop {
+                target,
+                test,
+                update,
+                body,
+                test_first,
+            } => {
+                write!(f, "{indent}loop #{}", target.0)?;
+                if let Some(test) = test {
+                    let keyword = if *test_first { "while" } else { "do-while" };
+                    write!(f, " {keyword} {}", self.expr(test))?;
+                }
+                if let Some(update) = update {
+                    write!(f, " update {}", self.expr(update))?;
+                }
+                writeln!(f)?;
+                self.write_statements(f, body, depth + 1)
+            }
+            Stmt::Break(target) => writeln!(f, "{indent}break #{}", target.0),
+            Stmt::Continue(target) => writeln!(f, "{indent}continue #{}", target.0),
+        }
+    }
+
     fn slot_ref(&self, id: SlotId) -> SlotRef<'_> {
         SlotRef { program: self, id }
     }
@@ -108,6 +163,24 @@ impl Display for ExprText<'_> {
             Expr::Get { object, key } => {
                 write!(f, "(get {} {})", program.expr(object), program.expr(key))
             }
+            Expr::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => write!(
+                f,
+                "(cond {} {} {})",
+                program.expr(test),
+                program.expr(consequent),
+                program.expr(alternate)
+            ),
+            Expr::Logical { op, left, right } => write!(
+                f,
+                "({} {} {})",
+                logical_name(*op),
+                program.expr(left),
+                program.expr(right)
+            ),
             Expr::Sequence(exprs) => write_list(f, program, "sequence", exprs),
             Expr::ConsoleLog(args) => write_list(f, program, "console.log", args),
         }
@@ -173,10 +246,19 @@ fn binary_name(op: BinaryOp) -> &'static str {
     }
 }
 
+fn logical_name(op: LogicalOp) -> &'static str {
+    match op {
+        LogicalOp::And => "and",
+        LogicalOp::Or => "or",
+        LogicalOp::Nullish => "nullish",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hir::Slot;
+    use crate::hir::TargetId;
 
     fn program(slots: Vec<Slot>, body: Vec<Stmt>) -> Program {
         Program { slots, body }
@@ -251,6 +333,90 @@ mod tests {
         assert_eq!(
             text,
             "slots\nbody\n  expr \"a\\\"\\\\\\u{A}\u{e9}\u{1F600}\\u{D800}\"\n"
+        );
+    }
+
+    #[test]
+    fn nested_statements_print_indented_under_their_head() {
+        let text = program(
+            vec![],
+            vec![
+                Stmt::Block {
+                    target: Some(TargetId(0)),
+                    body: vec![
+                        Stmt::If {
+                            test: Expr::Boolean(true),
+                            consequent: vec![Stmt::Break(TargetId(0))],
+                            alternate: vec![Stmt::Expr(Expr::Null)],
+                        },
+                        Stmt::If {
+                            test: Expr::Boolean(false),
+                            consequent: vec![],
+                            alternate: vec![],
+                        },
+                    ],
+                },
+                Stmt::Loop {
+                    target: TargetId(1),
+                    test: Some(Expr::Boolean(true)),
+                    update: Some(Expr::Number(1.0)),
+                    body: vec![Stmt::Continue(TargetId(1))],
+                    test_first: true,
+                },
+                Stmt::Loop {
+                    target: TargetId(2),
+                    test: Some(Expr::Boolean(false)),
+                    update: None,
+                    body: vec![Stmt::Block {
+                        target: None,
+                        body: vec![],
+                    }],
+                    test_first: false,
+                },
+                Stmt::Loop {
+                    target: TargetId(3),
+                    test: None,
+                    update: None,
+                    body: vec![Stmt::Break(TargetId(3))],
+                    test_first: true,
+                },
+            ],
+        )
+        .to_string();
+
+        assert_eq!(
+            text,
+            "slots\nbody\n  block #0\n    if true\n      break #0\n    else\n      expr null\n    if false\n  \
+             loop #1 while true update 1\n    continue #1\n  loop #2 do-while false\n    block\n  \
+             loop #3\n    break #3\n"
+        );
+    }
+
+    #[test]
+    fn conditional_and_logical_expressions_print_their_operator() {
+        let logical = |op| Expr::Logical {
+            op,
+            left: Box::new(Expr::Number(0.0)),
+            right: Box::new(Expr::Number(1.0)),
+        };
+        let text = program(
+            vec![],
+            vec![Stmt::Expr(Expr::Sequence(vec![
+                Expr::Conditional {
+                    test: Box::new(Expr::Boolean(true)),
+                    consequent: Box::new(Expr::Number(1.0)),
+                    alternate: Box::new(Expr::Number(2.0)),
+                },
+                logical(LogicalOp::And),
+                logical(LogicalOp::Or),
+                logical(LogicalOp::Nullish),
+            ]))],
+        )
+        .to_string();
+
+        assert_eq!(
+            text,
+            "slots\nbody\n  expr (sequence (cond true 1 2) (and 0 1) (or 0 1) (nullish 0 1))\n"
         );
     }
 }
