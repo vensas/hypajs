@@ -4,7 +4,7 @@ An ahead-of-time compiler that turns JavaScript and TypeScript into native binar
 high execution speed.
 
 Status: `hypajs build` compiles a small subset of JavaScript to a native executable: number, boolean, string, `null` and
-`undefined` values, variables, operators, control flow, functions, objects, arrays and `console.log`. `hypajs check`
+`undefined` values, variables, operators, control flow, functions, objects, arrays, exceptions and `console.log`. `hypajs check`
 parses a
 JavaScript file and reports errors, and `hypajs dump-hir` prints the high-level intermediate representation (HIR). See
 [docs/design.md](docs/design.md).
@@ -55,13 +55,26 @@ cargo run -p hypajs -- build app.js -o app
 
 `build` compiles one JavaScript file to a native executable. It prints nothing and exits 0 on success. Errors in the
 file are printed like those of `check`, and the command exits 1. The executable prints what Node prints for the
-same file. A `let` or `const` read or written before its declaration prints
-`Uncaught ReferenceError: Cannot access 'a' before initialization` on stderr and exits 1. Reading, writing or
-deleting a property of `undefined` or `null`, `in` with a right operand that is no object, a cyclic `__proto__`,
-building a string longer than 536870888 code units, setting an array's `length` to anything but an integer from 0 to
-4294967295 and `for`-`of` over a value that is not iterable end the same way with a TypeError or a RangeError. Calling
-a value that is not a function prints `Uncaught TypeError: x is not a function` and exits 1. Deep recursion overflows
-the native stack and crashes instead of throwing a RangeError.
+same file. Deep recursion overflows the native stack and crashes instead of throwing a RangeError.
+
+`throw` throws any value, and `try` with `catch (e)`, `catch` without a variable and `finally` works as in Node, also
+across function calls. `finally` runs however its `try` ends: normally, by a throw, or by a `return`, `break` or
+`continue` out of it. `Error`, `TypeError`, `RangeError` and `ReferenceError` make error objects with and without
+`new`; an error inherits `name` from the prototype of its constructor and has its own `message`. Errors of the
+runtime are such objects and can be caught: a `let` or `const` read or written before its declaration, reading an
+undeclared variable, calling a value that is not a function, reading, writing or deleting a property of `undefined`
+or `null`, `in` with a right operand that is no object, a cyclic `__proto__`, building a string longer than 536870888
+code units, setting an array's `length` to anything but an integer from 0 to 4294967295 and `for`-`of` over a value
+that is not iterable. An exception that no `catch` receives prints `Uncaught` and the error on stderr, such as
+`Uncaught TypeError: x is not a function`, and exits 1. An error prints as `name: message`; any other value as
+`console.log` would print it inside an object, such as `Uncaught 'text'`.
+
+Exceptions use an error flag instead of unwind tables: a runtime call or a compiled function that throws returns a
+marker value, the thrown value waits in the runtime, and the caller checks the result after each call. Errors still
+differ from Node in a few places. They have no `stack`, so `console.log` prints them as Node prints an error without
+a stack, `[TypeError: x is not a function]`. An error converts to a string as `[object Object]`, and `new` works only
+with the four error constructors. Joining an array to a string longer than the maximum length still ends the program
+with an uncaught RangeError, even inside `try`.
 
 `build` supports everything in the HIR (see below). A string is stored with one byte per code unit when all its units
 fit Latin-1, and with two bytes per UTF-16 code unit otherwise. String memory is never freed yet. `console.log`
@@ -163,6 +176,11 @@ and prints as a loop `while (iterator-step $n)` whose body first stores `(iterat
 `object-prototype` is `Object.prototype`. A compound assignment or update of a property stores the object and the key
 in `temp` slots, so each is evaluated once.
 
+`throw <expr>` throws a value. `try` prints its body, then `catch` and `finally` with theirs; a `catch (e)` body starts
+with `init $n:e caught`, which stores the caught exception. `(undeclared x)` reads a name that no scope declares and
+throws a ReferenceError, and `Error`, `TypeError`, `RangeError` and `ReferenceError` are the error constructors;
+`new TypeError(m)` prints as `(call TypeError m)`.
+
 Each function prints after the body as `function #n name` with its `params` and its own `body`; `(function #n)`
 creates a function object and `(call f args...)` calls it. Function declarations are stored before the first
 statement of their program or function body, so they can be called before their declaration. A slot marked
@@ -184,13 +202,16 @@ labels, labeled statements, block statements, the conditional operator, `&&`, `|
 `== != === !== < <= > >=`, `in`, the comma operator, object literals with `key: value`, shorthand, string, number and
 computed keys and `__proto__: value`, reading, assigning, updating and deleting properties with `.name` and `[key]`,
 `Object.prototype`, array literals with holes, `for`-`of` with a declaration, a variable or a property as its target,
-function declarations, function expressions, arrow functions, `return`, calls to functions, method calls and calls to
-`console.log`. A call with fewer arguments than parameters passes `undefined` for the rest; extra arguments
+function declarations, function expressions, arrow functions, `return`, calls to functions, method calls, calls to
+`console.log`, `throw`, `try`/`catch`/`finally`, the four error constructors and `new` with them. A call with fewer arguments than parameters passes `undefined` for the rest; extra arguments
 are evaluated and ignored. A function can use the variables of every enclosing function and block, and of the
 program's top level. Function declarations inside a block, `this`, `arguments`, default and rest parameters,
 generators and async functions are errors, and so are methods, getters, setters, spread and a second `__proto__:
 value` in object literals, spread in array literals and calls, destructuring, `for await`, calls of `console` methods
-other than `log`, `delete` of a variable and any other use of `Object`. An anonymous function or
+other than `log`, `delete` of a variable, any other use of `Object`, `new` with any other callee, destructuring in
+`catch` and assigning to an undeclared variable. Reading an undeclared variable throws a ReferenceError when it runs,
+and `typeof` of one is `"undefined"`; reading a global of Node that hypajs does not have yet, such as `Math`,
+`parseInt` or `require`, is an error at build time. An anonymous function or
 arrow stored under a computed key takes the key as its name. A string's `length` and indices count UTF-16 code units,
 and a function's `length` and `name` are its parameter count and name; every other property of a string, number or
 boolean comes from `Object.prototype`. Assigning to a `const`, declaring a `let` or `const` name twice in one scope or
