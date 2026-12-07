@@ -545,6 +545,8 @@ printf '#!/bin/sh\nexit 0\n' > "$2" && chmod +x "$2""#;
             "user.name=test",
             "-c",
             "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
             "commit",
             "--quiet",
             "--allow-empty",
