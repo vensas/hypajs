@@ -24,17 +24,22 @@ pub enum ObjectKind {
     Function = 1,
 }
 
+/// The start of every heap object. The rest of the object is reached through `&ObjectHeader` and changes, so the
+/// header holds a `Cell`: a shared reference to a type without one tells the compiler that nothing behind it changes.
 #[derive(Debug)]
 #[repr(C, align(8))]
 pub struct ObjectHeader {
     kind: ObjectKind,
-    reserved: u32,
+    reserved: Cell<u32>,
 }
 
 impl ObjectHeader {
     /// The header of a heap object; only [`Object`] and [`Function`] put one in front of their data.
     pub(crate) const fn new(kind: ObjectKind) -> ObjectHeader {
-        ObjectHeader { kind, reserved: 0 }
+        ObjectHeader {
+            kind,
+            reserved: Cell::new(0),
+        }
     }
 
     pub fn kind(&self) -> ObjectKind {
