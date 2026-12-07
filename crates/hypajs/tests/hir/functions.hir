@@ -19,7 +19,7 @@ function #0 fib
   params $4:n
   body
     return (cond (lt (load $4:n) 2) (load $4:n) (add (call (load $0:fib) (sub (load $4:n) 1)) (call (load $0:fib) (sub (load $4:n) 2))))
-function #1 square
+function #1 square arrow
   params $5:x
   body
     return (mul (load $5:x) (load $5:x))

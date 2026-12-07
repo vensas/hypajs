@@ -5,6 +5,7 @@ use crate::convert::{to_number, to_string};
 use crate::error::error_summary;
 use crate::function::Function;
 use crate::object::{ObjectHeader, PropertyKey, function_prototype, object_prototype};
+use crate::ops::ordinary_has_instance;
 use crate::parse::{parse_float, parse_int};
 use crate::string::JsString;
 use crate::value::{Kind, Value};
@@ -518,13 +519,18 @@ fn function_base(function: &Function, constructor: Option<&[u16]>) -> Vec<u16> {
     base
 }
 
-/// The name of the constructor `util.inspect` shows in front of an object: `Object`, `Function` or `Array` when the
-/// prototype chain reaches `Object.prototype`, `Function.prototype` or `Array.prototype`, `None` for an object whose
-/// prototype is `null`. A chain that ends in `null` further up shows its first prototype as Node does.
+/// The name of the constructor `util.inspect` shows in front of an object. Along the object's prototype chain, the
+/// object included, the first object decides that has an own `constructor`, a function with a name that the object
+/// is an instance of, or that is `Object.prototype`, `Function.prototype` or `Array.prototype`, which name `Object`,
+/// `Function` and `Array`. `None` for an object whose prototype is `null`. A chain that ends in `null` further up
+/// shows its first prototype as Node does.
 fn constructor_name(object: &'static ObjectHeader) -> Option<Vec<u16>> {
     let mut current = Some(object);
     let mut first_prototype = None;
     while let Some(link) = current {
+        if let Some(name) = own_constructor_name(object, link) {
+            return Some(name);
+        }
         if !std::ptr::eq(link, object) {
             if std::ptr::eq(link, object_prototype()) {
                 return Some(utf16("Object"));
@@ -544,6 +550,26 @@ fn constructor_name(object: &'static ObjectHeader) -> Option<Vec<u16>> {
     name.extend(Inspector::new(-1).value(first.as_value(), 0));
     name.push(u16::from(b'>'));
     Some(name)
+}
+
+/// The name of the own `constructor` of `link` when it is a function with a name and `object` is an instance of it.
+fn own_constructor_name(
+    object: &'static ObjectHeader,
+    link: &'static ObjectHeader,
+) -> Option<Vec<u16>> {
+    let constructor = link.own_data_property(PropertyKey::new(JsString::new("constructor")))?;
+    let function = constructor.as_function()?;
+    if function.name().is_empty()
+        || !ordinary_has_instance(object.as_value(), function).unwrap_or(false)
+    {
+        return None;
+    }
+    Some(function.name().code_units().collect())
+}
+
+/// The name of the class of an object, as V8 shows it in `#<Name>`; `None` for an object whose prototype is `null`.
+pub(crate) fn class_name(object: &'static ObjectHeader) -> Option<String> {
+    constructor_name(object).map(|name| String::from_utf16_lossy(&name))
 }
 
 fn format_number(number: f64) -> String {
@@ -1207,6 +1233,38 @@ mod tests {
 
         assert_eq!(inspect(orphan), "[Function (null prototype): g]");
         assert_eq!(inspect(anonymous), "[Function (anonymous)] Object");
+    }
+
+    fn constructor(name: &str) -> &'static Function {
+        Function::closure(
+            no_code,
+            JsString::new(name),
+            0,
+            JsString::new(""),
+            Vec::new(),
+            true,
+        )
+    }
+
+    #[test]
+    fn an_instance_shows_the_name_of_its_constructor() {
+        let point = constructor("Point");
+        let instance = point.construct(&[]);
+        set(instance, "x", Value::from_i32(1));
+        let prototype = crate::ops::get_property(point.as_value(), string("prototype")).unwrap();
+        let anonymous = constructor("").construct(&[]);
+        let replaced = constructor("K");
+        let replaced_instance = replaced.construct(&[]);
+        let replaced_prototype =
+            crate::ops::get_property(replaced.as_value(), string("prototype")).unwrap();
+        set(replaced_prototype, "constructor", Value::from_i32(5));
+
+        assert_eq!(inspect(instance), "Point { x: 1 }");
+        assert_eq!(inspect(point.construct(&[])), "Point {}");
+        assert_eq!(inspect(prototype), "{}");
+        assert_eq!(inspect(anonymous), "{}");
+        assert_eq!(inspect(replaced_instance), "{}");
+        assert_eq!(class_name(instance.as_object().unwrap()).unwrap(), "Point");
     }
 
     #[test]

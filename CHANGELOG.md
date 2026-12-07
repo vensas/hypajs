@@ -61,5 +61,12 @@
   an error flag: a call that throws returns a marker value that its caller checks. Reading an undeclared variable
   throws a ReferenceError at run time instead of failing the build, unless it names a Node global that hypajs does not
   have yet. `console.log` prints an error as `[TypeError: message]`.
+- Add `this`, methods and `new`: `this` is the object of a method call and `undefined` in a plain call in strict
+  code, arrows use the `this` of the function around them, and top-level `this` is an empty object like Node's
+  `module.exports`. Object literals take methods. `new` works with every function declaration and expression, which
+  now have a `prototype` property, and with bound functions; arrows, methods and built-in methods throw
+  `... is not a constructor`. `instanceof` follows the prototype chain, `Function.prototype` has `call`, `apply` and
+  `bind`, and `console.log` prints an object made by `new F()` as `F { ... }`. Sloppy code gets an empty object
+  instead of the global object for a plain call and keeps a primitive `this` unwrapped.
 - CI checks pull requests on Linux only and checks pushes to `main` and manual runs on Linux and macOS. Each
   check times out after 30 minutes.

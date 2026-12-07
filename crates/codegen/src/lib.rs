@@ -65,11 +65,15 @@ declare void @hypajs_throw(i64)
 declare i64 @hypajs_catch()
 declare void @hypajs_report_uncaught() noreturn
 declare i64 @hypajs_error_constructor(i64)
-declare i64 @hypajs_new_function(ptr, i64, i64, i64, ptr, i64)
+declare i64 @hypajs_new_function(ptr, i64, i64, i64, ptr, i64, i1 zeroext)
 declare ptr @hypajs_new_cell(i64)
 declare ptr @hypajs_capture(i64, i64)
 declare i64 @hypajs_call(i64, ptr, i64, ptr, i64)
 declare i64 @hypajs_call_method(i64, i64, ptr, i64, ptr, i64)
+declare i64 @hypajs_construct(i64, ptr, i64, ptr, i64)
+declare i64 @hypajs_instance_of(i64, i64)
+declare i64 @hypajs_module_this()
+declare i64 @hypajs_sloppy_this(i64)
 declare i64 @hypajs_argument(ptr, i64, i64)
 declare i64 @hypajs_new_array(ptr, i64)
 declare i64 @hypajs_iterate(i64, ptr, i64)
@@ -79,8 +83,8 @@ declare i64 @hypajs_iterator_value(i64)
 
 /// Returns an LLVM module whose `main` function runs the program and returns 0. Each HIR function becomes an
 /// internal function `@function.<n>` that takes the function object, the `this` value of the call, a pointer to the
-/// arguments and their count; it ignores `this` until the HIR has it. A function reads the cells of its captured slots
-/// from the function object, and returns the exception marker when it throws.
+/// arguments and their count. A function reads the cells of its captured slots from the function object, and returns
+/// the exception marker when it throws.
 pub fn emit_ir(program: &Program) -> Result<String, CodegenError> {
     let mut owned = vec![false; program.slots.len()];
     for function in &program.functions {
@@ -117,6 +121,7 @@ pub fn emit_ir(program: &Program) -> Result<String, CodegenError> {
             .copied()
             .collect();
         let mut emitter = Emitter::new(program, &slots, globals, main.next_global);
+        emitter.this = Some(function.strict);
         emitter.prologue(function);
         emitter.statements(&function.body)?;
         definitions.push_str(&emitter.finish_function(FunctionId(index as u32)));
@@ -159,6 +164,8 @@ struct Emitter<'a> {
     finally: Vec<Finally>,
     /// The registers holding the exception of each enclosing `catch` block, innermost last.
     caught: Vec<String>,
+    /// In a function, whether it is strict, which keeps its `this` as the caller passed it; `None` in `main`.
+    this: Option<bool>,
 }
 
 /// The handler that leaves the function with the pending exception.
@@ -218,6 +225,7 @@ impl<'a> Emitter<'a> {
             next_check: 0,
             finally: Vec::new(),
             caught: Vec::new(),
+            this: None,
         }
     }
 
@@ -817,7 +825,47 @@ impl<'a> Emitter<'a> {
                 let kind = error_kind(*constructor);
                 self.call_value("hypajs_error_constructor", &[&(kind as u8).to_string()])
             }
+            Expr::New {
+                callee,
+                arguments,
+                text,
+            } => self.construct(callee, arguments, text)?,
+            Expr::This => match self.this {
+                Some(true) => "%this".to_owned(),
+                Some(false) => self.call_value("hypajs_sloppy_this", &["%this"]),
+                None => {
+                    return Err(CodegenError {
+                        message: "the `this` of a call outside of a function".to_owned(),
+                    });
+                }
+            },
+            Expr::ModuleThis => self.call_value("hypajs_module_this", &[]),
+            Expr::InstanceOf { value, target } => {
+                let value = self.expression(value)?;
+                let target = self.expression(target)?;
+                self.call_checked("hypajs_instance_of", &[&value, &target])
+            }
         })
+    }
+
+    /// The callee is evaluated before the arguments; the runtime checks that it is a constructor.
+    fn construct(
+        &mut self,
+        callee: &Expr,
+        arguments: &[Expr],
+        text: &str,
+    ) -> Result<String, CodegenError> {
+        let callee = self.expression(callee)?;
+        let array = self.arguments(arguments)?;
+        let text_global = self.bytes(text.as_bytes());
+        let register = self.register();
+        self.line(format_args!(
+            "{register} = call i64 @hypajs_construct(i64 {callee}, ptr {array}, i64 {}, ptr {text_global}, i64 {})",
+            arguments.len(),
+            text.len()
+        ));
+        self.check(&register);
+        Ok(register)
     }
 
     /// The elements are evaluated in order into an array in the frame, a hole as the runtime's hole marker.
@@ -918,9 +966,10 @@ impl<'a> Emitter<'a> {
         let register = self.register();
         self.line(format_args!(
             "{register} = call i64 @hypajs_new_function(ptr @function.{}, i64 {name}, i64 {}, i64 {source}, \
-             ptr {cells}, i64 {count})",
+             ptr {cells}, i64 {count}, i1 {})",
             id.0,
-            function.params.len()
+            function.params.len(),
+            function.kind.is_constructor()
         ));
         register
     }
@@ -1690,7 +1739,7 @@ mod tests {
         assert!(
             ir.contains(
                 "%r4 = call i64 @hypajs_new_function(ptr @function.0, i64 %r1, i64 1, i64 %r3, \
-                 ptr null, i64 0)"
+                 ptr null, i64 0, i1 false)"
             ),
             "{ir}"
         );
@@ -1805,7 +1854,7 @@ mod tests {
             outer.contains(
                 "%r7 = load ptr, ptr %slot.1\n  \
                  %r8 = getelementptr inbounds [1 x ptr], ptr %cells6, i64 0, i64 0\n  store ptr %r7, ptr %r8\n  \
-                 %r9 = call i64 @hypajs_new_function(ptr @function.0, i64 %r3, i64 0, i64 %r5, ptr %cells6, i64 1)\n"
+                 %r9 = call i64 @hypajs_new_function(ptr @function.0, i64 %r3, i64 0, i64 %r5, ptr %cells6, i64 1, i1 false)\n"
             ),
             "{ir}"
         );
@@ -2150,5 +2199,65 @@ mod tests {
             ir.contains("define internal i64 @function.0(i64 %callee, i64 %this, ptr %arguments, i64 %count)"),
             "{ir}"
         );
+    }
+
+    #[test]
+    fn a_strict_function_reads_this_as_passed_and_a_sloppy_one_through_the_runtime() {
+        let strict = ir("(function () { 'use strict'; return this; });");
+        let sloppy = ir("(function () { return this; });");
+
+        assert!(
+            function_ir(&strict, 0).contains("ret i64 %this"),
+            "{strict}"
+        );
+        assert!(
+            function_ir(&sloppy, 0).contains("%r0 = call i64 @hypajs_sloppy_this(i64 %this)"),
+            "{sloppy}"
+        );
+    }
+
+    #[test]
+    fn an_arrow_reads_this_from_the_cell_its_enclosing_function_fills() {
+        let ir = ir("(function () { 'use strict'; return () => this; });");
+
+        let outer = function_ir(&ir, 1);
+        assert!(
+            outer.contains("%r0 = call ptr @hypajs_new_cell(i64 ")
+                && outer.contains("store i64 %this, ptr %r"),
+            "{ir}"
+        );
+        assert!(
+            function_ir(&ir, 0).contains("call ptr @hypajs_capture(i64 %callee, i64 0)"),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn top_level_this_is_the_module_this_of_the_runtime() {
+        let ir = ir("this; (() => this)();");
+
+        assert!(ir.contains("%r0 = call i64 @hypajs_module_this()"), "{ir}");
+        assert!(
+            function_ir(&ir, 0).contains("call i64 @hypajs_module_this()"),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn new_and_instanceof_call_the_runtime_and_check_for_an_exception() {
+        let ir = ir("function F() {} new F(1) instanceof F;");
+
+        assert!(
+            ir.contains(
+                "%r8 = call i64 @hypajs_construct(i64 %r5, ptr %args6, i64 1, ptr @name.2, i64 1)"
+            ),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("%r10 = call i64 @hypajs_instance_of(i64 %r8, i64 %r9)"),
+            "{ir}"
+        );
+        assert_eq!(ir.matches("icmp eq i64 %r").count(), 2, "{ir}");
+        assert!(ir.contains("ptr null, i64 0, i1 true)"), "{ir}");
     }
 }

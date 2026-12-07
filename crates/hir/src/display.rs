@@ -1,7 +1,8 @@
 use std::fmt::{self, Display, Formatter};
 
 use crate::hir::{
-    BinaryOp, Expr, LogicalOp, Program, Property, SlotId, SlotKind, Stmt, Tdz, UnaryOp,
+    BinaryOp, Expr, FunctionKind, LogicalOp, Program, Property, SlotId, SlotKind, Stmt, Tdz,
+    UnaryOp,
 };
 
 impl Display for Program {
@@ -33,6 +34,14 @@ impl Display for Program {
             write!(f, "function #{index}")?;
             if !function.name.is_empty() {
                 write!(f, " {}", function.name)?;
+            }
+            match function.kind {
+                FunctionKind::Normal => {}
+                FunctionKind::Arrow => write!(f, " arrow")?,
+                FunctionKind::Method => write!(f, " method")?,
+            }
+            if function.strict {
+                write!(f, " strict")?;
             }
             writeln!(f)?;
             if !function.params.is_empty() {
@@ -317,6 +326,23 @@ impl Display for ExprText<'_> {
             Expr::Caught => f.write_str("caught"),
             Expr::Undeclared(name) => write!(f, "(undeclared {name})"),
             Expr::ErrorConstructor(constructor) => f.write_str(constructor.name()),
+            Expr::New {
+                callee, arguments, ..
+            } => {
+                write!(f, "(new {}", program.expr(callee))?;
+                for argument in arguments {
+                    write!(f, " {}", program.expr(argument))?;
+                }
+                f.write_str(")")
+            }
+            Expr::This => f.write_str("this"),
+            Expr::ModuleThis => f.write_str("module-this"),
+            Expr::InstanceOf { value, target } => write!(
+                f,
+                "(instanceof {} {})",
+                program.expr(value),
+                program.expr(target)
+            ),
         }
     }
 }

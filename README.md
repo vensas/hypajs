@@ -3,11 +3,10 @@
 An ahead-of-time compiler that turns JavaScript and TypeScript into native binaries, built for low memory use and
 high execution speed.
 
-Status: `hypajs build` compiles a small subset of JavaScript to a native executable: number, boolean, string, `null` and
-`undefined` values, variables, operators, control flow, functions, objects, arrays, exceptions and `console.log`. `hypajs check`
-parses a
-JavaScript file and reports errors, and `hypajs dump-hir` prints the high-level intermediate representation (HIR). See
-[docs/design.md](docs/design.md).
+Status: `hypajs build` compiles a small subset of JavaScript to a native executable: number, boolean, string, `null`
+and `undefined` values, variables, operators, control flow, functions, `this`, methods, `new`, objects, arrays,
+exceptions and `console.log`. `hypajs check` parses a JavaScript file and reports errors, and `hypajs dump-hir` prints
+the high-level intermediate representation (HIR). See [docs/design.md](docs/design.md).
 
 ## Build and test
 
@@ -72,9 +71,8 @@ that is not iterable. An exception that no `catch` receives prints `Uncaught` an
 Exceptions use an error flag instead of unwind tables: a runtime call or a compiled function that throws returns a
 marker value, the thrown value waits in the runtime, and the caller checks the result after each call. Errors still
 differ from Node in a few places. They have no `stack`, so `console.log` prints them as Node prints an error without
-a stack, `[TypeError: x is not a function]`. An error converts to a string as `[object Object]`, and `new` works only
-with the four error constructors. Joining an array to a string longer than the maximum length still ends the program
-with an uncaught RangeError, even inside `try`.
+a stack, `[TypeError: x is not a function]`. An error converts to a string as `[object Object]`. Joining an array to a
+string longer than the maximum length still ends the program with an uncaught RangeError, even inside `try`.
 
 `build` supports everything in the HIR (see below). A string is stored with one byte per code unit when all its units
 fit Latin-1, and with two bytes per UTF-16 code unit otherwise. String memory is never freed yet. `console.log`
@@ -83,6 +81,27 @@ without its hidden properties.
 
 A function is a heap object. `console.log` prints it as `[Function: name]`, converting it to a string gives its
 source text, and `length` and `name` read its parameter count and name. Function memory is never freed yet.
+
+`this` in a function is the `this` of its call: the object for a method call `o.m()`, and `undefined` for a plain call
+in strict code, which starts with `'use strict'` in the program or in the function or a function around it. An arrow
+function uses the `this` of the function around it, and at the top level `this` is an empty object, like the
+`module.exports` that Node passes a CommonJS module. `new F(...)` calls `F` with a new object whose prototype is
+`F.prototype`, or `Object.prototype` when that is no object, and returns what `F` returns when that is an object,
+otherwise the new object. Every function declaration and function expression has a `prototype` property, an object
+whose hidden `constructor` is the function, which is made when it is first used and can't be deleted. Arrows, methods
+of object literals and built-in methods have none, and `new` with them throws a TypeError such as
+`o.m is not a constructor`. `instanceof` looks for the right operand's `prototype` along the prototype chain of the
+left operand, and throws Node's TypeErrors for a right operand that is no object, not callable or has a `prototype`
+that is no object. `Function.prototype` has `call`, `apply` and `bind`: `apply` takes the elements of an array or an
+array-like object, `bind` makes a function named `bound <name>` that also works with `new`. `console.log` prints an
+object made by `new F()` as `F { ... }`.
+
+`this` still differs from Node in a few places. In sloppy code a plain call passes an empty object instead of the
+global object, because hypajs has no global object yet, and a string, number or boolean stays a primitive where Node
+makes a wrapper object, so `typeof this` is `'number'` in `f.call(1)`. `console.log` names an object that inherits
+from an error prototype after the error, such as `TypeError { a: 1 }` where Node prints `[TypeError] { a: 1 }`, and an
+object whose prototype chain ends in `null` without a named constructor as `Object <...>` where Node names the
+constructor that made it. `new.target`, `super`, getters, setters and classes are not supported.
 
 An object has a prototype and its own properties in a dictionary that keeps their order: keys that are array indices
 (`0` to `4294967294`) come first and ascending, all other keys in the order they were added. A property read that
@@ -97,8 +116,8 @@ Objects still differ from Node in a few places. `Object.prototype` has none of i
 `'toString' in {}` is `false`. An object converts to a primitive as `[object Object]`: its own `valueOf` and
 `toString` are not called, and an object whose prototype chain does not reach `Object.prototype` converts the same
 way where Node throws a TypeError. Strings, numbers and booleans have no prototypes of their own yet, so their
-`__proto__` is `Object.prototype`, and `Function.prototype` prints as `{}`. A function has no `prototype` property,
-and its `length` and `name` can't be deleted.
+`__proto__` is `Object.prototype`, and `Function.prototype` prints as `{}`. A function's `length` and `name` can't be
+deleted.
 
 An array keeps its elements apart from its other properties: up to 1024 elements past its end in one block, in
 which a missing element is a hole, and elements further out one by one, so `a[4294967294] = 1` stores one element.
@@ -111,8 +130,7 @@ elements with `,`, so `[1, [2, 3]] + ''` is `1,2,3`. `console.log` prints arrays
 prints `[length]`. Array memory is never freed yet.
 
 Arrays still differ from Node in a few places. `Array.prototype` has only `push` and `pop`, and there is no `Array`
-global. An array converts to a string without calling its own `join` or `toString`. A method call passes the object
-as `this` only to `push` and `pop`, because compiled functions can't use `this` yet. Calling `push` or `pop` on a
+global. An array converts to a string without calling its own `join` or `toString`. Calling `push` or `pop` on a
 string, number or boolean changes a new empty object instead of the value's wrapper object. `for`-`of` doesn't call
 `Symbol.iterator`: it iterates strings and objects whose prototype chain reaches `Array.prototype`.
 
@@ -178,8 +196,12 @@ in `temp` slots, so each is evaluated once.
 
 `throw <expr>` throws a value. `try` prints its body, then `catch` and `finally` with theirs; a `catch (e)` body starts
 with `init $n:e caught`, which stores the caught exception. `(undeclared x)` reads a name that no scope declares and
-throws a ReferenceError, and `Error`, `TypeError`, `RangeError` and `ReferenceError` are the error constructors;
-`new TypeError(m)` prints as `(call TypeError m)`.
+throws a ReferenceError, and `Error`, `TypeError`, `RangeError` and `ReferenceError` are the error constructors.
+
+`(new f args...)` constructs, and `(instanceof v f)` is the `instanceof` operator. `this` is the `this` of the call of
+the function it is in, and `module-this` the `this` of the top level. A function that is no arrow and contains an
+arrow that uses `this` stores its `this` in a `captured` slot named `this`, which the arrow captures. A function
+prints `arrow` or `method` after its name when it is one, and `strict` when it is strict code.
 
 Each function prints after the body as `function #n name` with its `params` and its own `body`; `(function #n)`
 creates a function object and `(call f args...)` calls it. Function declarations are stored before the first
@@ -199,23 +221,23 @@ The HIR covers number, boolean, string, `null` and `undefined` literals, templat
 and `const` with block scoping, `if`/`else`, `while`, `do`-`while`, `for`, `break` and `continue` with and without
 labels, labeled statements, block statements, the conditional operator, `&&`, `||`, `??`, `=`, `+=`, `-=`, `*=`, `/=`,
 `%=`, `++`, `--`, the unary operators `-`, `+`, `!`, `typeof` and `void`, the operators `+ - * / %`,
-`== != === !== < <= > >=`, `in`, the comma operator, object literals with `key: value`, shorthand, string, number and
-computed keys and `__proto__: value`, reading, assigning, updating and deleting properties with `.name` and `[key]`,
-`Object.prototype`, array literals with holes, `for`-`of` with a declaration, a variable or a property as its target,
-function declarations, function expressions, arrow functions, `return`, calls to functions, method calls, calls to
-`console.log`, `throw`, `try`/`catch`/`finally`, the four error constructors and `new` with them. A call with fewer arguments than parameters passes `undefined` for the rest; extra arguments
-are evaluated and ignored. A function can use the variables of every enclosing function and block, and of the
-program's top level. Function declarations inside a block, `this`, `arguments`, default and rest parameters,
-generators and async functions are errors, and so are methods, getters, setters, spread and a second `__proto__:
-value` in object literals, spread in array literals and calls, destructuring, `for await`, calls of `console` methods
-other than `log`, `delete` of a variable, any other use of `Object`, `new` with any other callee, destructuring in
-`catch`, a `var` with the name of its `catch` parameter and assigning to an undeclared variable. Reading an undeclared
-variable throws a ReferenceError when it runs, and `typeof` of one is `"undefined"`; reading a global of Node that
-hypajs does not have yet, such as `Math`, `parseInt` or `require`, is an error at build time. An anonymous function or
-arrow stored under a computed key takes the key as its name. A string's `length` and indices count UTF-16 code units,
-and a function's `length` and `name` are its parameter count and name; every other property of a string, number or
-boolean comes from `Object.prototype`. Assigning to a `const`, declaring a `let` or `const` name twice in one scope or
-also with `var`, and declaring `undefined`, `NaN` or `Infinity` with `var` or at the top level are errors. An
+`== != === !== < <= > >=`, `in`, `instanceof`, the comma operator, object literals with `key: value`, shorthand,
+string, number and computed keys, methods and `__proto__: value`, reading, assigning, updating and deleting properties
+with `.name` and `[key]`, `Object.prototype`, array literals with holes, `for`-`of` with a declaration, a variable or a
+property as its target, function declarations, function expressions, arrow functions, `return`, `this`, calls to
+functions, method calls, `new`, calls to `console.log`, `throw`, `try`/`catch`/`finally` and the four error
+constructors. A call with fewer arguments than parameters passes `undefined` for the rest; extra arguments are
+evaluated and ignored. A function can use the variables of every enclosing function and block, and of the program's
+top level. Function declarations inside a block, `arguments`, `new.target`, `super`, default and rest parameters,
+generators and async functions are errors, and so are getters, setters, spread and a second `__proto__: value` in
+object literals, spread in array literals and calls, destructuring, `for await`, calls of `console` methods other than
+`log`, `delete` of a variable, any other use of `Object`, destructuring in `catch`, a `var` with the name of its
+`catch` parameter and assigning to an undeclared variable. Reading an undeclared variable throws a ReferenceError when
+it runs, and `typeof` of one is `"undefined"`; reading a global of Node that hypajs does not have yet, such as `Math`,
+`parseInt` or `require`, is an error at build time. An anonymous function, arrow or method under a computed key takes
+the key as its name. A string's `length` and indices count UTF-16 code units, and a function's `length` and `name`
+are its parameter count and name; every other property of a string, number or boolean comes from `Object.prototype`.
+Assigning to a `const`, declaring a `let` or `const` name twice in one scope or also with `var`, and declaring `undefined`, `NaN` or `Infinity` with `var` or at the top level are errors. An
 assignment to a `const` is an error even where it never runs, such as in an `if` branch that is not taken, while Node
 throws a TypeError only when it runs. Every other construct is an error that names it.
 

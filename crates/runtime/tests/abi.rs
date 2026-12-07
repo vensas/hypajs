@@ -1,13 +1,14 @@
 use hypajs_runtime::{
     JsString, TypeOf, Value, hypajs_add, hypajs_argument, hypajs_call, hypajs_call_method,
-    hypajs_capture, hypajs_catch, hypajs_console_log, hypajs_define_named_property,
-    hypajs_define_property, hypajs_delete_property, hypajs_div, hypajs_error_constructor,
-    hypajs_get_property, hypajs_greater_equal, hypajs_greater_than, hypajs_has_property,
-    hypajs_init_prototype, hypajs_iterate, hypajs_iterator_step, hypajs_iterator_value,
-    hypajs_less_equal, hypajs_less_than, hypajs_loose_equals, hypajs_mul, hypajs_neg,
-    hypajs_new_array, hypajs_new_cell, hypajs_new_function, hypajs_new_object,
-    hypajs_object_prototype, hypajs_rem, hypajs_set_property, hypajs_strict_equals, hypajs_sub,
-    hypajs_throw, hypajs_throw_not_defined, hypajs_throw_tdz, hypajs_to_boolean, hypajs_to_number,
+    hypajs_capture, hypajs_catch, hypajs_console_log, hypajs_construct,
+    hypajs_define_named_property, hypajs_define_property, hypajs_delete_property, hypajs_div,
+    hypajs_error_constructor, hypajs_get_property, hypajs_greater_equal, hypajs_greater_than,
+    hypajs_has_property, hypajs_init_prototype, hypajs_instance_of, hypajs_iterate,
+    hypajs_iterator_step, hypajs_iterator_value, hypajs_less_equal, hypajs_less_than,
+    hypajs_loose_equals, hypajs_module_this, hypajs_mul, hypajs_neg, hypajs_new_array,
+    hypajs_new_cell, hypajs_new_function, hypajs_new_object, hypajs_object_prototype, hypajs_rem,
+    hypajs_set_property, hypajs_sloppy_this, hypajs_strict_equals, hypajs_sub, hypajs_throw,
+    hypajs_throw_not_defined, hypajs_throw_tdz, hypajs_to_boolean, hypajs_to_number,
     hypajs_to_number_value, hypajs_to_string, hypajs_typeof, hypajs_typeof_value,
 };
 
@@ -167,7 +168,7 @@ unsafe extern "C" fn second_argument(
 
 #[test]
 fn a_function_made_through_the_c_abi_is_called_with_its_arguments() {
-    let new_function: unsafe extern "C" fn(_, Value, usize, Value, _, usize) -> Value =
+    let new_function: unsafe extern "C" fn(_, Value, usize, Value, _, usize, bool) -> Value =
         hypajs_new_function;
     let function = unsafe {
         new_function(
@@ -177,6 +178,7 @@ fn a_function_made_through_the_c_abi_is_called_with_its_arguments() {
             string("function f(a, b) {}"),
             std::ptr::null(),
             0,
+            true,
         )
     };
     let arguments = [int(1), int(2), int(3)];
@@ -219,6 +221,7 @@ fn a_closure_reads_and_writes_the_cell_it_was_made_with() {
             string("() => x"),
             cells.as_ptr(),
             1,
+            false,
         )
     };
     let text = "f";
@@ -239,6 +242,7 @@ fn a_function_defined_under_a_computed_key_takes_the_key_as_its_name() {
             string("() => 3"),
             std::ptr::null(),
             0,
+            false,
         )
     };
     let object = hypajs_new_object();
@@ -392,4 +396,94 @@ fn error_constructors_are_numbered_functions() {
     assert_text(hypajs_get_property(error, string("name")), "TypeError");
     assert_text(hypajs_get_property(error, string("message")), "boom");
     assert_eq!(hypajs_error_constructor(1), constructor);
+}
+
+unsafe extern "C" fn store_first_argument_as_x(
+    _: Value,
+    this: Value,
+    arguments: *const Value,
+    count: usize,
+) -> Value {
+    let value = unsafe { hypajs_argument(arguments, count, 0) };
+    hypajs_set_property(this, string("x"), value);
+    Value::UNDEFINED
+}
+
+fn new_constructor(constructor: bool) -> Value {
+    unsafe {
+        hypajs_new_function(
+            store_first_argument_as_x,
+            string("F"),
+            1,
+            string("function F(x) { this.x = x; }"),
+            std::ptr::null(),
+            0,
+            constructor,
+        )
+    }
+}
+
+#[test]
+fn new_through_the_c_abi_makes_an_instance_of_the_constructor() {
+    let constructor = new_constructor(true);
+    let arguments = [int(7)];
+    let text = "F";
+
+    let object = unsafe {
+        hypajs_construct(
+            constructor,
+            arguments.as_ptr(),
+            1,
+            text.as_ptr(),
+            text.len(),
+        )
+    };
+
+    assert_eq!(hypajs_get_property(object, string("x")), int(7));
+    assert_eq!(hypajs_instance_of(object, constructor), Value::TRUE);
+    assert_eq!(
+        hypajs_instance_of(hypajs_new_object(), constructor),
+        Value::FALSE
+    );
+    assert_eq!(hypajs_instance_of(int(1), constructor), Value::FALSE);
+}
+
+#[test]
+fn new_and_instanceof_throw_type_errors_for_unsuitable_operands() {
+    let text = "m";
+    let method = new_constructor(false);
+
+    assert_eq!(
+        caught_text(unsafe { hypajs_construct(method, std::ptr::null(), 0, text.as_ptr(), 1) }),
+        "TypeError: m is not a constructor"
+    );
+    assert_eq!(
+        caught_text(unsafe { hypajs_construct(int(5), std::ptr::null(), 0, text.as_ptr(), 1) }),
+        "TypeError: m is not a constructor"
+    );
+    assert_eq!(
+        caught_text(hypajs_instance_of(hypajs_new_object(), int(5))),
+        "TypeError: Right-hand side of 'instanceof' is not an object"
+    );
+    assert_eq!(
+        caught_text(hypajs_instance_of(hypajs_new_object(), hypajs_new_object())),
+        "TypeError: Right-hand side of 'instanceof' is not callable"
+    );
+    assert_eq!(
+        caught_text(hypajs_instance_of(hypajs_new_object(), method)),
+        "TypeError: Function has non-object prototype 'undefined' in instanceof check"
+    );
+}
+
+#[test]
+fn top_level_this_is_one_object_and_sloppy_this_replaces_undefined_and_null() {
+    let module_this = hypajs_module_this();
+    let global = hypajs_sloppy_this(Value::UNDEFINED);
+
+    assert_eq!(hypajs_module_this(), module_this);
+    assert_eq!(hypajs_typeof(module_this), TypeOf::Object);
+    assert_eq!(hypajs_sloppy_this(Value::NULL), global);
+    assert_eq!(hypajs_typeof(global), TypeOf::Object);
+    assert_ne!(global, module_this);
+    assert_eq!(hypajs_sloppy_this(int(5)), int(5));
 }

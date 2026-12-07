@@ -15,5 +15,5 @@ function #0 check
   params $1:value
   body
     if (load $1:value)
-      throw (call TypeError (add "bad " (load $1:value)))
+      throw (new TypeError (add "bad " (load $1:value)))
     return (undeclared missing)
