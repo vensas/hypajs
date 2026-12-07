@@ -3,15 +3,20 @@
 //!
 //! A slot is an `i64` in the frame, a global when it is shared, or, when it is captured, a pointer in the frame to the
 //! runtime cell that holds its value.
+//!
+//! Exceptions use the runtime's error flag: a call that can throw returns the exception marker, and the code after it
+//! branches to the current handler. The handler is the `catch` block of the enclosing `try`, the block that runs its
+//! `finally`, or the function's `unwind` block, which returns the marker to the caller; in `main` it reports the
+//! exception as uncaught.
 
 use std::collections::HashMap;
 use std::fmt::{self, Write};
 
 use hypajs_hir::{
-    BinaryOp, Expr, Function, FunctionId, LogicalOp, Program, Property, SlotId, SlotKind, Stmt,
-    TargetId, Tdz, UnaryOp,
+    BinaryOp, ErrorConstructor, Expr, Function, FunctionId, LogicalOp, Program, Property, SlotId,
+    SlotKind, Stmt, TargetId, Tdz, UnaryOp,
 };
-use hypajs_runtime::{Encoding, HEADER_SIZE, Value};
+use hypajs_runtime::{Encoding, ErrorKind, HEADER_SIZE, Value};
 
 /// A HIR construct that the code generator cannot translate yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,9 +43,9 @@ declare i64 @hypajs_to_number_value(i64)
 declare i64 @hypajs_to_string(i64)
 declare i64 @hypajs_typeof_value(i64)
 declare i64 @hypajs_get_property(i64, i64)
-declare void @hypajs_set_property(i64, i64, i64)
-declare zeroext i1 @hypajs_delete_property(i64, i64)
-declare zeroext i1 @hypajs_has_property(i64, i64)
+declare i64 @hypajs_set_property(i64, i64, i64)
+declare i64 @hypajs_delete_property(i64, i64)
+declare i64 @hypajs_has_property(i64, i64)
 declare i64 @hypajs_new_object()
 declare void @hypajs_define_property(i64, i64, i64)
 declare void @hypajs_define_named_property(i64, i64, i64)
@@ -54,7 +59,12 @@ declare zeroext i1 @hypajs_less_equal(i64, i64)
 declare zeroext i1 @hypajs_greater_than(i64, i64)
 declare zeroext i1 @hypajs_greater_equal(i64, i64)
 declare void @hypajs_console_log(ptr, i64)
-declare void @hypajs_throw_tdz(ptr, i64) noreturn
+declare void @hypajs_throw_tdz(ptr, i64)
+declare void @hypajs_throw_not_defined(ptr, i64)
+declare void @hypajs_throw(i64)
+declare i64 @hypajs_catch()
+declare void @hypajs_report_uncaught() noreturn
+declare i64 @hypajs_error_constructor(i64)
 declare i64 @hypajs_new_function(ptr, i64, i64, i64, ptr, i64)
 declare ptr @hypajs_new_cell(i64)
 declare ptr @hypajs_capture(i64, i64)
@@ -70,7 +80,7 @@ declare i64 @hypajs_iterator_value(i64)
 /// Returns an LLVM module whose `main` function runs the program and returns 0. Each HIR function becomes an
 /// internal function `@function.<n>` that takes the function object, the `this` value of the call, a pointer to the
 /// arguments and their count; it ignores `this` until the HIR has it. A function reads the cells of its captured slots
-/// from the function object.
+/// from the function object, and returns the exception marker when it throws.
 pub fn emit_ir(program: &Program) -> Result<String, CodegenError> {
     let mut owned = vec![false; program.slots.len()];
     for function in &program.functions {
@@ -140,12 +150,42 @@ struct Emitter<'a> {
     /// The basic block that instructions are appended to, for the incoming edges of `phi` instructions.
     current_block: String,
     targets: HashMap<TargetId, JumpTarget>,
+    /// The block that a pending exception branches to.
+    handler: String,
+    /// Whether a branch goes to the function's `unwind` block, which is then emitted.
+    unwinds: bool,
+    next_check: usize,
+    /// The `finally` blocks of the enclosing `try` statements, outermost first.
+    finally: Vec<Finally>,
+    /// The registers holding the exception of each enclosing `catch` block, innermost last.
+    caught: Vec<String>,
 }
+
+/// The handler that leaves the function with the pending exception.
+const UNWIND: &str = "unwind";
 
 /// Where `break` and `continue` to a target jump.
 struct JumpTarget {
     break_block: String,
     continue_block: Option<String>,
+    /// How many `finally` blocks enclose the target: a jump from inside more of them runs the others first.
+    finally_depth: usize,
+}
+
+/// The `finally` block of a `try` statement. Every way out of the `try` stores a completion kind in
+/// `%finally.kind.<id>` and branches to `finally.<id>`: 0 for the normal end, 1 for a throw, whose exception waits in
+/// `%finally.value.<id>`, and 2 onwards for each jump in `exits`. After the block the kind decides where to go on.
+struct Finally {
+    id: usize,
+    exits: Vec<Exit>,
+}
+
+/// A jump out of a `try` statement; a `return` carries its value in `%finally.value.<id>`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    Break(TargetId),
+    Continue(TargetId),
+    Return,
 }
 
 impl<'a> Emitter<'a> {
@@ -173,12 +213,23 @@ impl<'a> Emitter<'a> {
             next_global,
             current_block: "entry".to_owned(),
             targets: HashMap::new(),
+            handler: UNWIND.to_owned(),
+            unwinds: false,
+            next_check: 0,
+            finally: Vec::new(),
+            caught: Vec::new(),
         }
     }
 
+    /// An exception that reaches the end of `main` is reported as uncaught.
     fn finish(self) -> String {
+        let unwind = if self.unwinds {
+            format!("{UNWIND}:\n  call void @hypajs_report_uncaught()\n  unreachable\n")
+        } else {
+            String::new()
+        };
         format!(
-            "{DECLARATIONS}{globals}\ndefine i32 @main() {{\nentry:\n{entry}{body}  ret i32 0\n}}\n",
+            "{DECLARATIONS}{globals}\ndefine i32 @main() {{\nentry:\n{entry}{body}  ret i32 0\n{unwind}}}\n",
             globals = self.globals,
             entry = self.entry,
             body = self.body,
@@ -220,11 +271,20 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// A function without a `return` on its last path returns `undefined`.
+    /// A function without a `return` on its last path returns `undefined`; an exception it does not catch leaves it as
+    /// the exception marker.
     fn finish_function(&mut self, id: FunctionId) -> String {
+        let unwind = if self.unwinds {
+            format!(
+                "{UNWIND}:\n  ret i64 {}\n",
+                constant(Value::EXCEPTION.to_bits())
+            )
+        } else {
+            String::new()
+        };
         format!(
             "\ndefine internal i64 @function.{}(i64 %callee, i64 %this, ptr %arguments, i64 %count) {{\nentry:\n{entry}{body}  \
-             ret i64 {}\n}}\n",
+             ret i64 {}\n{unwind}}}\n",
             id.0,
             constant(Value::UNDEFINED.to_bits()),
             entry = self.entry,
@@ -303,6 +363,7 @@ impl<'a> Emitter<'a> {
                     JumpTarget {
                         break_block: end.clone(),
                         continue_block: None,
+                        finally_depth: self.finally.len(),
                     },
                 );
                 self.statements(body)?;
@@ -329,28 +390,221 @@ impl<'a> Emitter<'a> {
                 *test_first,
                 fresh,
             )?,
-            Stmt::Break(target) => {
-                let to = self.jump_target(*target)?.break_block.clone();
-                self.jump(&to);
-            }
-            Stmt::Continue(target) => {
-                let to = self
-                    .jump_target(*target)?
-                    .continue_block
-                    .clone()
-                    .ok_or_else(|| CodegenError {
-                        message: format!("`continue` to target #{} that is no loop", target.0),
-                    })?;
-                self.jump(&to);
-            }
+            Stmt::Break(target) => self.exit(Exit::Break(*target), None)?,
+            Stmt::Continue(target) => self.exit(Exit::Continue(*target), None)?,
             Stmt::Return(value) => {
                 let value = self.expression(value)?;
+                self.exit(Exit::Return, Some(&value))?;
+            }
+            Stmt::Throw(value) => {
+                let value = self.expression(value)?;
+                self.line(format_args!("call void @hypajs_throw(i64 {value})"));
+                self.raise();
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+            } => self.try_statement(body, catch.as_deref(), finally.as_deref())?,
+        }
+        Ok(())
+    }
+
+    /// Leaves for the target of a `break` or `continue`, or returns. A jump out of a `try` with `finally` goes to the
+    /// `finally` block first, which records it as one of its exits.
+    fn exit(&mut self, exit: Exit, value: Option<&str>) -> Result<(), CodegenError> {
+        let (to, depth) = match exit {
+            Exit::Return => (None, 0),
+            Exit::Break(target) => {
+                let target = self.jump_target(target)?;
+                (Some(target.break_block.clone()), target.finally_depth)
+            }
+            Exit::Continue(id) => {
+                let target = self.jump_target(id)?;
+                let to = target.continue_block.clone().ok_or_else(|| CodegenError {
+                    message: format!("`continue` to target #{} that is no loop", id.0),
+                })?;
+                (Some(to), target.finally_depth)
+            }
+        };
+        if self.finally.len() > depth {
+            let finally = self
+                .finally
+                .last_mut()
+                .expect("a finally encloses the jump");
+            let id = finally.id;
+            let index = match finally.exits.iter().position(|&known| known == exit) {
+                Some(index) => index,
+                None => {
+                    finally.exits.push(exit);
+                    finally.exits.len() - 1
+                }
+            };
+            self.line(format_args!(
+                "store i32 {}, ptr %finally.kind.{id}",
+                index + 2
+            ));
+            if let Some(value) = value {
+                self.line(format_args!("store i64 {value}, ptr %finally.value.{id}"));
+            }
+            self.jump(&format!("finally.{id}"));
+            return Ok(());
+        }
+        match to {
+            Some(to) => self.jump(&to),
+            None => {
+                let value = value.expect("a return carries its value");
                 self.line(format_args!("ret i64 {value}"));
                 let dead = self.block_name("dead");
                 self.start_block(&dead);
             }
         }
         Ok(())
+    }
+
+    /// The body runs with the `catch` block as its handler, or with the `finally` block's throw path when there is no
+    /// `catch`; the `catch` block runs with the throw path of `finally`. Each part that ends normally records kind 0
+    /// and runs `finally`, which then dispatches on the kind.
+    fn try_statement(
+        &mut self,
+        body: &[Stmt],
+        catch: Option<&[Stmt]>,
+        finally: Option<&[Stmt]>,
+    ) -> Result<(), CodegenError> {
+        let id = self.next_block;
+        self.next_block += 1;
+        let end = format!("try.end.{id}");
+        let catch_block = format!("catch.{id}");
+        let throw_to_finally = format!("finally.throw.{id}");
+        let outer = self.handler.clone();
+        let after_catch = if finally.is_some() {
+            let _ = writeln!(self.entry, "  %finally.kind.{id} = alloca i32");
+            let _ = writeln!(self.entry, "  %finally.value.{id} = alloca i64");
+            self.finally.push(Finally {
+                id,
+                exits: Vec::new(),
+            });
+            throw_to_finally.clone()
+        } else {
+            outer.clone()
+        };
+        self.handler = if catch.is_some() {
+            catch_block.clone()
+        } else {
+            after_catch.clone()
+        };
+        self.statements(body)?;
+        self.complete_try(id, finally.is_some(), &end);
+        if let Some(catch) = catch {
+            self.handler = after_catch;
+            self.start_block(&catch_block);
+            let caught = format!("%caught.{id}");
+            self.line(format_args!("{caught} = call i64 @hypajs_catch()"));
+            self.caught.push(caught);
+            self.statements(catch)?;
+            self.caught.pop();
+            self.complete_try(id, finally.is_some(), &end);
+        }
+        self.handler = outer;
+        if let Some(statements) = finally {
+            let finally = self.finally.pop().expect("the finally was pushed above");
+            self.start_block(&throw_to_finally);
+            let exception = self.register();
+            self.line(format_args!("{exception} = call i64 @hypajs_catch()"));
+            self.line(format_args!(
+                "store i64 {exception}, ptr %finally.value.{id}"
+            ));
+            self.line(format_args!("store i32 1, ptr %finally.kind.{id}"));
+            self.branch(&format!("finally.{id}"));
+            self.start_block(&format!("finally.{id}"));
+            self.statements(statements)?;
+            self.dispatch_finally(&finally, &end)?;
+        }
+        self.start_block(&end);
+        Ok(())
+    }
+
+    /// The normal end of the body or the `catch` block of a `try` statement.
+    fn complete_try(&mut self, id: usize, has_finally: bool, end: &str) {
+        if has_finally {
+            self.line(format_args!("store i32 0, ptr %finally.kind.{id}"));
+            self.branch(&format!("finally.{id}"));
+        } else {
+            self.branch(end);
+        }
+    }
+
+    /// After a `finally` block that ended normally: kind 0 goes on after the `try`, kind 1 throws the exception again
+    /// and every other kind takes its jump, through the next enclosing `finally` if there is one.
+    fn dispatch_finally(&mut self, finally: &Finally, end: &str) -> Result<(), CodegenError> {
+        let id = finally.id;
+        let kind = self.register();
+        self.line(format_args!("{kind} = load i32, ptr %finally.kind.{id}"));
+        let rethrow = format!("finally.rethrow.{id}");
+        let mut cases = format!("i32 1, label %{rethrow}");
+        for index in 0..finally.exits.len() {
+            let _ = write!(
+                cases,
+                " i32 {}, label %finally.exit.{id}.{index}",
+                index + 2
+            );
+        }
+        self.line(format_args!("switch i32 {kind}, label %{end} [ {cases} ]"));
+        self.start_block(&rethrow);
+        let exception = self.register();
+        self.line(format_args!(
+            "{exception} = load i64, ptr %finally.value.{id}"
+        ));
+        self.line(format_args!("call void @hypajs_throw(i64 {exception})"));
+        self.raise();
+        self.line(format_args!("unreachable"));
+        for (index, &exit) in finally.exits.iter().enumerate() {
+            self.start_block(&format!("finally.exit.{id}.{index}"));
+            if exit == Exit::Return {
+                let value = self.register();
+                self.line(format_args!("{value} = load i64, ptr %finally.value.{id}"));
+                self.exit(exit, Some(&value))?;
+            } else {
+                self.exit(exit, None)?;
+            }
+            self.line(format_args!("unreachable"));
+        }
+        Ok(())
+    }
+
+    /// Branches to the handler when `result` is the exception marker.
+    fn check(&mut self, result: &str) {
+        let index = self.next_check;
+        self.next_check += 1;
+        let thrown = format!("%thrown.{index}");
+        self.line(format_args!(
+            "{thrown} = icmp eq i64 {result}, {}",
+            constant(Value::EXCEPTION.to_bits())
+        ));
+        let handler = self.handler_block();
+        let next = format!("nothrow.{index}");
+        self.branch_if(&thrown, &handler, &next);
+        self.start_block(&next);
+    }
+
+    fn handler_block(&mut self) -> String {
+        if self.handler == UNWIND {
+            self.unwinds = true;
+        }
+        self.handler.clone()
+    }
+
+    /// Branches to the handler with the exception that the runtime holds; code after it never runs.
+    fn raise(&mut self) {
+        let handler = self.handler_block();
+        self.jump(&handler);
+    }
+
+    /// Calls a runtime function that can throw and checks its result.
+    fn call_checked(&mut self, function: &str, arguments: &[&str]) -> String {
+        let result = self.call_value(function, arguments);
+        self.check(&result);
+        result
     }
 
     fn jump_target(&self, target: TargetId) -> Result<&JumpTarget, CodegenError> {
@@ -408,6 +662,7 @@ impl<'a> Emitter<'a> {
             JumpTarget {
                 break_block: end.clone(),
                 continue_block: Some(next.clone()),
+                finally_depth: self.finally.len(),
             },
         );
         self.copy_to_new_cells(fresh);
@@ -475,26 +730,24 @@ impl<'a> Emitter<'a> {
             Expr::Get { object, key } => {
                 let object = self.expression(object)?;
                 let key = self.expression(key)?;
-                self.call_value("hypajs_get_property", &[&object, &key])
+                self.call_checked("hypajs_get_property", &[&object, &key])
             }
             Expr::Set { object, key, value } => {
                 let object = self.expression(object)?;
                 let key = self.expression(key)?;
                 let value = self.expression(value)?;
-                self.call_void("hypajs_set_property", &[&object, &key, &value]);
+                self.call_checked("hypajs_set_property", &[&object, &key, &value]);
                 value
             }
             Expr::Delete { object, key } => {
                 let object = self.expression(object)?;
                 let key = self.expression(key)?;
-                let deleted = self.call_bool("hypajs_delete_property", &[&object, &key]);
-                self.boolean(&deleted, true)
+                self.call_checked("hypajs_delete_property", &[&object, &key])
             }
             Expr::Has { key, object } => {
                 let key = self.expression(key)?;
                 let object = self.expression(object)?;
-                let found = self.call_bool("hypajs_has_property", &[&key, &object]);
-                self.boolean(&found, true)
+                self.call_checked("hypajs_has_property", &[&key, &object])
             }
             Expr::Object(properties) => self.object(properties)?,
             Expr::ObjectPrototype => self.call_value("hypajs_object_prototype", &[]),
@@ -536,6 +789,7 @@ impl<'a> Emitter<'a> {
                     "{register} = call i64 @hypajs_iterate(i64 {value}, ptr {text_global}, i64 {})",
                     text.len()
                 ));
+                self.check(&register);
                 register
             }
             Expr::IteratorStep(iterator) => {
@@ -546,6 +800,22 @@ impl<'a> Emitter<'a> {
             Expr::IteratorValue(iterator) => {
                 let iterator = self.expression(iterator)?;
                 self.call_value("hypajs_iterator_value", &[&iterator])
+            }
+            Expr::Caught => self.caught.last().cloned().ok_or_else(|| CodegenError {
+                message: "the caught exception outside of a `catch` block".to_owned(),
+            })?,
+            Expr::Undeclared(name) => {
+                let global = self.bytes(name.as_bytes());
+                self.line(format_args!(
+                    "call void @hypajs_throw_not_defined(ptr {global}, i64 {})",
+                    name.len()
+                ));
+                self.raise();
+                constant(Value::UNDEFINED.to_bits())
+            }
+            Expr::ErrorConstructor(constructor) => {
+                let kind = error_kind(*constructor);
+                self.call_value("hypajs_error_constructor", &[&(kind as u8).to_string()])
             }
         })
     }
@@ -574,7 +844,7 @@ impl<'a> Emitter<'a> {
     ) -> Result<String, CodegenError> {
         let object = self.expression(object)?;
         let key = self.expression(key)?;
-        let callee = self.call_value("hypajs_get_property", &[&object, &key]);
+        let callee = self.call_checked("hypajs_get_property", &[&object, &key]);
         let array = self.arguments(arguments)?;
         let text_global = self.bytes(text.as_bytes());
         let register = self.register();
@@ -584,6 +854,7 @@ impl<'a> Emitter<'a> {
             arguments.len(),
             text.len()
         ));
+        self.check(&register);
         Ok(register)
     }
 
@@ -670,6 +941,7 @@ impl<'a> Emitter<'a> {
             arguments.len(),
             text.len()
         ));
+        self.check(&register);
         Ok(register)
     }
 
@@ -904,7 +1176,7 @@ impl<'a> Emitter<'a> {
     fn binary(&mut self, op: BinaryOp, left: &str, right: &str) -> String {
         let arguments = [left, right];
         let comparison = match op {
-            BinaryOp::Add => return self.call_value("hypajs_add", &arguments),
+            BinaryOp::Add => return self.call_checked("hypajs_add", &arguments),
             BinaryOp::Sub => return self.call_value("hypajs_sub", &arguments),
             BinaryOp::Mul => return self.call_value("hypajs_mul", &arguments),
             BinaryOp::Div => return self.call_value("hypajs_div", &arguments),
@@ -983,6 +1255,7 @@ impl<'a> Emitter<'a> {
         self.start_block(&dead);
     }
 
+    /// Throws the ReferenceError and branches to the handler.
     fn call_throw_tdz(&mut self, slot: SlotId) {
         let slot = self.program.slot(slot);
         debug_assert!(matches!(slot.kind, SlotKind::Let | SlotKind::Const));
@@ -992,8 +1265,17 @@ impl<'a> Emitter<'a> {
             "call void @hypajs_throw_tdz(ptr {global}, i64 {})",
             name.len()
         ));
-        self.line(format_args!("unreachable"));
+        let handler = self.handler_block();
+        self.branch(&handler);
     }
+}
+
+/// The runtime's number of the error constructor, which `hypajs_error_constructor` takes.
+fn error_kind(constructor: ErrorConstructor) -> ErrorKind {
+    ErrorKind::ALL
+        .into_iter()
+        .find(|kind| kind.name() == constructor.name())
+        .expect("every error constructor of the HIR exists in the runtime")
 }
 
 fn constant(bits: u64) -> String {
@@ -1152,7 +1434,7 @@ mod tests {
         );
         assert!(
             ir.contains(
-                "call void @hypajs_throw_tdz(ptr @name.0, i64 1)\n  unreachable\ndead.0:\n"
+                "call void @hypajs_throw_tdz(ptr @name.0, i64 1)\n  br label %unwind\ndead.0:\n"
             ),
             "{ir}"
         );
@@ -1458,7 +1740,7 @@ mod tests {
             function.contains(&format!(
                 "%r0 = load i64, ptr @slot.1\n  %r1 = icmp eq i64 %r0, {uninitialized}\n  \
                  br i1 %r1, label %tdz.throw.0, label %tdz.ok.1\ntdz.throw.0:\n  \
-                 call void @hypajs_throw_tdz(ptr @name.2, i64 1)\n  unreachable\ntdz.ok.1:\n  ret i64 %r0\n"
+                 call void @hypajs_throw_tdz(ptr @name.2, i64 1)\n  br label %unwind\ntdz.ok.1:\n  ret i64 %r0\n"
             )),
             "{ir}"
         );
@@ -1601,16 +1883,16 @@ mod tests {
 
         assert!(
             ir.contains(&format!(
-                "call void @hypajs_set_property(i64 %r0, i64 %r1, i64 {two})"
+                "%r2 = call i64 @hypajs_set_property(i64 %r0, i64 %r1, i64 {two})"
             )),
             "{ir}"
         );
         assert!(
-            ir.contains("call zeroext i1 @hypajs_delete_property(i64 %r2, i64 %r3)"),
+            ir.contains("%r5 = call i64 @hypajs_delete_property(i64 %r3, i64 %r4)"),
             "{ir}"
         );
         assert!(
-            ir.contains("call zeroext i1 @hypajs_has_property(i64 %r6, i64 %r7)"),
+            ir.contains("%r8 = call i64 @hypajs_has_property(i64 %r6, i64 %r7)"),
             "{ir}"
         );
         assert!(ir.contains("call i64 @hypajs_object_prototype()"), "{ir}");
@@ -1672,6 +1954,192 @@ mod tests {
             ir.contains("call i64 @hypajs_iterator_value(i64 %r6)"),
             "{ir}"
         );
+    }
+
+    fn exception_marker() -> i64 {
+        Value::EXCEPTION.to_bits() as i64
+    }
+
+    #[test]
+    fn a_call_that_can_throw_branches_to_the_handler_on_the_exception_marker() {
+        let ir = ir("var f; f();");
+        let marker = exception_marker();
+
+        assert!(
+            ir.contains(&format!(
+                "%r1 = call i64 @hypajs_call(i64 %r0, ptr null, i64 0, ptr @name.0, i64 1)\n  \
+                 %thrown.0 = icmp eq i64 %r1, {marker}\n  br i1 %thrown.0, label %unwind, label %nothrow.0\n\
+                 nothrow.0:\n"
+            )),
+            "{ir}"
+        );
+        assert!(
+            ir.ends_with(
+                "  ret i32 0\nunwind:\n  call void @hypajs_report_uncaught()\n  unreachable\n}\n"
+            ),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_function_returns_the_exception_marker_when_it_throws() {
+        let ir = ir("(function () { throw 1; });");
+        let function = function_ir(&ir, 0);
+
+        assert!(
+            function.contains(&format!(
+                "call void @hypajs_throw(i64 {})\n  br label %unwind\ndead.0:\n",
+                Value::from_i32(1).to_bits() as i64
+            )),
+            "{ir}"
+        );
+        assert!(
+            function.ends_with(&format!("unwind:\n  ret i64 {}", exception_marker())),
+            "{ir}"
+        );
+        assert!(!ir.contains("@hypajs_report_uncaught()\n"), "{ir}");
+    }
+
+    #[test]
+    fn a_try_body_throws_to_its_catch_block_which_takes_the_exception() {
+        let ir = ir("var f; try { f(); } catch (e) { e; }");
+
+        assert!(
+            ir.contains("br i1 %thrown.0, label %catch.0, label %nothrow.0\n"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains(
+                "br label %try.end.0\ncatch.0:\n  %caught.0 = call i64 @hypajs_catch()\n  \
+                 store i64 %caught.0, ptr %slot.1\n"
+            ),
+            "{ir}"
+        );
+        assert!(!ir.contains("unwind"), "{ir}");
+    }
+
+    #[test]
+    fn a_throw_inside_catch_goes_to_the_enclosing_handler() {
+        let ir = ir("var f; try {} catch { f(); }");
+
+        assert!(
+            ir.contains("br i1 %thrown.0, label %unwind, label %nothrow.0\n"),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn finally_records_how_the_try_ended_and_dispatches_on_it() {
+        let ir = ir("var f; try { f(); } finally { f; }");
+
+        assert!(ir.contains("%finally.kind.0 = alloca i32"), "{ir}");
+        assert!(ir.contains("%finally.value.0 = alloca i64"), "{ir}");
+        assert!(
+            ir.contains("br i1 %thrown.0, label %finally.throw.0, label %nothrow.0\n"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("store i32 0, ptr %finally.kind.0\n  br label %finally.0\n"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains(
+                "finally.throw.0:\n  %r2 = call i64 @hypajs_catch()\n  store i64 %r2, ptr %finally.value.0\n  \
+                 store i32 1, ptr %finally.kind.0\n  br label %finally.0\n"
+            ),
+            "{ir}"
+        );
+        assert!(
+            ir.contains(
+                "%r4 = load i32, ptr %finally.kind.0\n  \
+                 switch i32 %r4, label %try.end.0 [ i32 1, label %finally.rethrow.0 ]\n\
+                 finally.rethrow.0:\n  %r5 = load i64, ptr %finally.value.0\n  call void @hypajs_throw(i64 %r5)\n  \
+                 br label %unwind\n"
+            ),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_jump_out_of_try_runs_finally_and_then_takes_the_jump() {
+        let ir = ir("(function () { while (1) { try { break; } finally {} } return 1; });");
+        let function = function_ir(&ir, 0);
+
+        assert!(
+            function.contains("store i32 2, ptr %finally.kind.4\n  br label %finally.4\n"),
+            "{ir}"
+        );
+        assert!(
+            function.contains(
+                "switch i32 %r2, label %try.end.4 [ i32 1, label %finally.rethrow.4 \
+                 i32 2, label %finally.exit.4.0 ]"
+            ),
+            "{ir}"
+        );
+        assert!(
+            function.contains("finally.exit.4.0:\n  br label %loop.end.3\n"),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_return_through_two_finally_blocks_carries_its_value() {
+        let ir = ir("(function () { try { try { return 7; } finally {} } finally {} });");
+        let function = function_ir(&ir, 0);
+        let seven = Value::from_i32(7).to_bits() as i64;
+
+        assert!(
+            function.contains(&format!(
+                "store i32 2, ptr %finally.kind.1\n  store i64 {seven}, ptr %finally.value.1\n  \
+                 br label %finally.1\n"
+            )),
+            "{ir}"
+        );
+        assert!(
+            function.contains(
+                "finally.exit.1.0:\n  %r3 = load i64, ptr %finally.value.1\n  \
+                 store i32 2, ptr %finally.kind.0\n  store i64 %r3, ptr %finally.value.0\n  br label %finally.0\n"
+            ),
+            "{ir}"
+        );
+        assert!(
+            function.contains(
+                "finally.exit.0.0:\n  %r7 = load i64, ptr %finally.value.0\n  ret i64 %r7\n"
+            ),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn an_undeclared_read_throws_a_reference_error_and_error_constructors_are_numbered() {
+        let ir = ir("missing; TypeError; ReferenceError;");
+
+        assert!(
+            ir.contains("@name.0 = private unnamed_addr constant [7 x i8] c\"missing\""),
+            "{ir}"
+        );
+        assert!(
+            ir.contains(
+                "call void @hypajs_throw_not_defined(ptr @name.0, i64 7)\n  br label %unwind\ndead.0:\n"
+            ),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("call i64 @hypajs_error_constructor(i64 1)"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("call i64 @hypajs_error_constructor(i64 3)"),
+            "{ir}"
+        );
+        for constructor in [
+            ErrorConstructor::Error,
+            ErrorConstructor::TypeError,
+            ErrorConstructor::RangeError,
+            ErrorConstructor::ReferenceError,
+        ] {
+            assert_eq!(error_kind(constructor).name(), constructor.name());
+        }
     }
 
     #[test]

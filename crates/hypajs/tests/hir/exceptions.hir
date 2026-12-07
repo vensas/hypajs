@@ -1,0 +1,19 @@
+slots
+  $0 var check
+  $1 param value
+  $2 let e
+body
+  expr (store $0:check (function #0))
+  try
+    expr (call (load $0:check) 1)
+  catch
+    init $2:e caught
+    expr (console.log (get (load $2:e) "message") "undefined")
+  finally
+    expr (console.log Error)
+function #0 check
+  params $1:value
+  body
+    if (load $1:value)
+      throw (call TypeError (add "bad " (load $1:value)))
+    return (undeclared missing)

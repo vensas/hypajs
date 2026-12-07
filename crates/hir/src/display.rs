@@ -129,6 +129,24 @@ impl Program {
             Stmt::Break(target) => writeln!(f, "{indent}break #{}", target.0),
             Stmt::Continue(target) => writeln!(f, "{indent}continue #{}", target.0),
             Stmt::Return(value) => writeln!(f, "{indent}return {}", self.expr(value)),
+            Stmt::Throw(value) => writeln!(f, "{indent}throw {}", self.expr(value)),
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                writeln!(f, "{indent}try")?;
+                self.write_statements(f, body, depth + 1)?;
+                if let Some(catch) = catch {
+                    writeln!(f, "{indent}catch")?;
+                    self.write_statements(f, catch, depth + 1)?;
+                }
+                if let Some(finally) = finally {
+                    writeln!(f, "{indent}finally")?;
+                    self.write_statements(f, finally, depth + 1)?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -296,6 +314,9 @@ impl Display for ExprText<'_> {
             Expr::IteratorValue(iterator) => {
                 write!(f, "(iterator-value {})", program.expr(iterator))
             }
+            Expr::Caught => f.write_str("caught"),
+            Expr::Undeclared(name) => write!(f, "(undeclared {name})"),
+            Expr::ErrorConstructor(constructor) => f.write_str(constructor.name()),
         }
     }
 }
