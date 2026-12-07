@@ -127,6 +127,17 @@ pub enum Stmt {
     Continue(TargetId),
     /// Ends the function with the value; only in a function body.
     Return(Expr),
+    /// Throws the value. The nearest enclosing `catch` receives it; without one the function throws it to its
+    /// caller, and the program reports it as uncaught.
+    Throw(Expr),
+    /// Runs `body`. When it throws, `catch` runs; its first statement stores [`Expr::Caught`] in the variable of
+    /// `catch (e)`. `finally` runs after `body` and `catch` however they end: normally, by a throw, or by a `break`,
+    /// `continue` or `return` out of them. When `finally` ends normally, the throw or the jump carries on.
+    Try {
+        body: Vec<Stmt>,
+        catch: Option<Vec<Stmt>>,
+        finally: Option<Vec<Stmt>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -232,6 +243,42 @@ pub enum Expr {
     IteratorStep(Box<Expr>),
     /// The element the iterator moved to last.
     IteratorValue(Box<Expr>),
+    /// The exception the enclosing `catch` received; only in a `catch` body.
+    Caught,
+    /// A read of a name that no scope declares and that is no global; it throws a ReferenceError.
+    Undeclared(String),
+    /// The global error constructor.
+    ErrorConstructor(ErrorConstructor),
+}
+
+/// The error constructors a program can use. Calling one with or without `new` makes an error object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorConstructor {
+    Error,
+    TypeError,
+    RangeError,
+    ReferenceError,
+}
+
+impl ErrorConstructor {
+    pub fn from_name(name: &str) -> Option<ErrorConstructor> {
+        match name {
+            "Error" => Some(ErrorConstructor::Error),
+            "TypeError" => Some(ErrorConstructor::TypeError),
+            "RangeError" => Some(ErrorConstructor::RangeError),
+            "ReferenceError" => Some(ErrorConstructor::ReferenceError),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ErrorConstructor::Error => "Error",
+            ErrorConstructor::TypeError => "TypeError",
+            ErrorConstructor::RangeError => "RangeError",
+            ErrorConstructor::ReferenceError => "ReferenceError",
+        }
+    }
 }
 
 /// One entry of an object literal.

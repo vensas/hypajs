@@ -4,22 +4,168 @@ use hypajs_parser::SourceError;
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
     AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator,
-    BindingIdentifier, BindingPattern, CallExpression, Expression, ForOfStatement, ForStatement,
-    ForStatementInit, ForStatementLeft, FormalParameters, Function, IdentifierReference,
-    LabelIdentifier, LogicalOperator, MemberExpression, ObjectExpression, ObjectMethodKind,
-    ObjectPropertyKind, Program, SimpleAssignmentTarget, Statement, StaticMemberExpression,
-    TemplateLiteral, UnaryExpression, UnaryOperator, UpdateExpression, UpdateOperator,
-    VariableDeclaration, VariableDeclarationKind,
+    BindingIdentifier, BindingPattern, CallExpression, CatchClause, Expression, ForOfStatement,
+    ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, Function,
+    IdentifierReference, LabelIdentifier, LogicalOperator, MemberExpression, NewExpression,
+    ObjectExpression, ObjectMethodKind, ObjectPropertyKind, Program, SimpleAssignmentTarget,
+    Statement, StaticMemberExpression, TemplateLiteral, UnaryExpression, UnaryOperator,
+    UpdateExpression, UpdateOperator, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 
 use crate::hir::{
-    self, BinaryOp, Expr, FunctionId, LogicalOp, Property, Slot, SlotId, SlotKind, Stmt, TargetId,
-    Tdz, UnaryOp,
+    self, BinaryOp, ErrorConstructor, Expr, FunctionId, LogicalOp, Property, Slot, SlotId,
+    SlotKind, Stmt, TargetId, Tdz, UnaryOp,
 };
 
 // Non-writable properties of the global object: a script cannot rebind them.
 const GLOBAL_CONSTANTS: [&str; 3] = ["undefined", "NaN", "Infinity"];
+
+// The globals of a Node 26 script (`Object.getOwnPropertyNames(globalThis)`) and the variables of its CommonJS module
+// wrapper that hypajs does not have yet. Reading one is a build error, because reading any other undeclared name
+// throws a ReferenceError where Node would find the global.
+const NODE_GLOBALS: &[&str] = &[
+    "AbortController",
+    "AbortSignal",
+    "AggregateError",
+    "Array",
+    "ArrayBuffer",
+    "AsyncDisposableStack",
+    "Atomics",
+    "BigInt",
+    "BigInt64Array",
+    "BigUint64Array",
+    "Blob",
+    "Boolean",
+    "BroadcastChannel",
+    "Buffer",
+    "ByteLengthQueuingStrategy",
+    "CloseEvent",
+    "CompressionStream",
+    "CountQueuingStrategy",
+    "Crypto",
+    "CryptoKey",
+    "CustomEvent",
+    "DOMException",
+    "DataView",
+    "Date",
+    "DecompressionStream",
+    "DisposableStack",
+    "ErrorEvent",
+    "EvalError",
+    "Event",
+    "EventTarget",
+    "File",
+    "FinalizationRegistry",
+    "Float16Array",
+    "Float32Array",
+    "Float64Array",
+    "FormData",
+    "Function",
+    "Headers",
+    "Int16Array",
+    "Int32Array",
+    "Int8Array",
+    "Intl",
+    "Iterator",
+    "JSON",
+    "Map",
+    "Math",
+    "MessageChannel",
+    "MessageEvent",
+    "MessagePort",
+    "Navigator",
+    "Number",
+    "Object",
+    "Performance",
+    "PerformanceEntry",
+    "PerformanceMark",
+    "PerformanceMeasure",
+    "PerformanceObserver",
+    "PerformanceObserverEntryList",
+    "PerformanceResourceTiming",
+    "Promise",
+    "Proxy",
+    "QuotaExceededError",
+    "ReadableByteStreamController",
+    "ReadableStream",
+    "ReadableStreamBYOBReader",
+    "ReadableStreamBYOBRequest",
+    "ReadableStreamDefaultController",
+    "ReadableStreamDefaultReader",
+    "Reflect",
+    "RegExp",
+    "Request",
+    "Response",
+    "Set",
+    "SharedArrayBuffer",
+    "Storage",
+    "String",
+    "SubtleCrypto",
+    "SuppressedError",
+    "Symbol",
+    "SyntaxError",
+    "Temporal",
+    "TextDecoder",
+    "TextDecoderStream",
+    "TextEncoder",
+    "TextEncoderStream",
+    "TransformStream",
+    "TransformStreamDefaultController",
+    "URIError",
+    "URL",
+    "URLPattern",
+    "URLSearchParams",
+    "Uint16Array",
+    "Uint32Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "WeakMap",
+    "WeakRef",
+    "WeakSet",
+    "WebAssembly",
+    "WebSocket",
+    "WritableStream",
+    "WritableStreamDefaultController",
+    "WritableStreamDefaultWriter",
+    "atob",
+    "btoa",
+    "clearImmediate",
+    "clearInterval",
+    "clearTimeout",
+    "console",
+    "crypto",
+    "decodeURI",
+    "decodeURIComponent",
+    "encodeURI",
+    "encodeURIComponent",
+    "escape",
+    "eval",
+    "fetch",
+    "global",
+    "globalThis",
+    "isFinite",
+    "isNaN",
+    "localStorage",
+    "navigator",
+    "parseFloat",
+    "parseInt",
+    "performance",
+    "process",
+    "queueMicrotask",
+    "sessionStorage",
+    "setImmediate",
+    "setInterval",
+    "setTimeout",
+    "structuredClone",
+    "unescape",
+    "__dirname",
+    "__filename",
+    "arguments",
+    "exports",
+    "module",
+    "require",
+];
 
 pub(crate) fn lower_program(program: &Program<'_>) -> Result<hir::Program, Vec<SourceError>> {
     let mut lowerer = Lowerer {
@@ -423,10 +569,72 @@ impl Lowerer<'_> {
                     .map_or(Expr::Undefined, |argument| self.expression(argument));
                 body.push(Stmt::Return(value));
             }
+            Statement::ThrowStatement(statement) => {
+                body.push(Stmt::Throw(self.expression(&statement.argument)));
+            }
+            Statement::TryStatement(statement) => {
+                let block = self.block(&statement.block.body);
+                let catch = statement
+                    .handler
+                    .as_ref()
+                    .map(|handler| self.catch_clause(handler));
+                let finally = statement
+                    .finalizer
+                    .as_ref()
+                    .map(|finalizer| self.block(&finalizer.body));
+                body.push(Stmt::Try {
+                    body: block,
+                    catch,
+                    finally,
+                });
+            }
             _ => {
                 self.unsupported(statement.span().start, statement_name(statement));
             }
         }
+    }
+
+    /// `catch (e) { ... }` stores the caught exception in `e`, a variable of its own scope around the block.
+    fn catch_clause(&mut self, handler: &CatchClause<'_>) -> Vec<Stmt> {
+        let Some(param) = &handler.param else {
+            return self.block(&handler.body.body);
+        };
+        let BindingPattern::BindingIdentifier(id) = &param.pattern else {
+            self.unsupported(param.pattern.span().start, "destructuring");
+            return self.block(&handler.body.body);
+        };
+        let name = id.name.as_str();
+        for statement in &handler.body.body {
+            if let Statement::VariableDeclaration(declaration) = statement
+                && declaration.kind != VariableDeclarationKind::Var
+            {
+                for (declared, offset) in bound_names(declaration) {
+                    if declared == name {
+                        self.already_declared(name, offset);
+                    }
+                }
+            }
+            let mut vars = Vec::new();
+            var_names(statement, &mut vars);
+            for (declared, offset) in vars {
+                if declared == name {
+                    self.unsupported(offset, "a `var` with the name of its catch parameter");
+                }
+            }
+        }
+        let slot = self.new_slot(SlotKind::Let, Some(id.name.to_string()));
+        self.initialized[slot.index()] = true;
+        self.scopes.push(Scope::from([(id.name.to_string(), slot)]));
+        let mut body = vec![Stmt::Init {
+            slot,
+            value: Expr::Caught,
+        }];
+        body.extend(self.block(&handler.body.body));
+        let scope = self
+            .scopes
+            .pop()
+            .expect("the catch parameter's scope was entered above");
+        self.with_cells(&scope, body)
     }
 
     fn enter_target(&mut self, labels: Vec<String>, is_loop: bool) -> TargetId {
@@ -869,6 +1077,7 @@ impl Lowerer<'_> {
                     .collect(),
             ),
             Expression::CallExpression(call) => self.call(call),
+            Expression::NewExpression(new) => self.new_expression(new),
             Expression::ConditionalExpression(conditional) => Expr::Conditional {
                 test: Box::new(self.expression(&conditional.test)),
                 consequent: Box::new(self.expression(&conditional.consequent)),
@@ -1234,9 +1443,21 @@ impl Lowerer<'_> {
                 "arguments" if self.function.is_some() => {
                     self.unsupported(identifier.span.start, "`arguments`")
                 }
-                _ => self.undeclared(identifier),
+                _ => match ErrorConstructor::from_name(name) {
+                    Some(constructor) => Expr::ErrorConstructor(constructor),
+                    None if NODE_GLOBALS.contains(&name) => self.undeclared(identifier),
+                    None => Expr::Undeclared(name.to_owned()),
+                },
             },
         }
+    }
+
+    /// Whether reading the name throws a ReferenceError because no scope declares it and it is no global.
+    fn is_undeclared(&self, name: &str) -> bool {
+        matches!(self.find(name), Binding::Missing)
+            && !GLOBAL_CONSTANTS.contains(&name)
+            && !NODE_GLOBALS.contains(&name)
+            && ErrorConstructor::from_name(name).is_none()
     }
 
     fn undeclared(&mut self, identifier: &IdentifierReference<'_>) -> Expr {
@@ -1269,6 +1490,12 @@ impl Lowerer<'_> {
     }
 
     fn unary(&mut self, unary: &UnaryExpression<'_>) -> Expr {
+        if unary.operator == UnaryOperator::Typeof
+            && let Expression::Identifier(identifier) = unary.argument.without_parentheses()
+            && self.is_undeclared(&identifier.name)
+        {
+            return Expr::String("undefined".encode_utf16().collect());
+        }
         let op = match unary.operator {
             UnaryOperator::UnaryNegation => UnaryOp::Neg,
             UnaryOperator::UnaryPlus => UnaryOp::ToNumber,
@@ -1534,7 +1761,7 @@ impl Lowerer<'_> {
     /// method of `console`.
     fn call(&mut self, call: &CallExpression<'_>) -> Expr {
         if !call.optional && self.is_console_log(&call.callee) {
-            return Expr::ConsoleLog(self.arguments(call));
+            return Expr::ConsoleLog(self.arguments(&call.arguments));
         }
         if call.optional || self.is_console_method(&call.callee) {
             return self.unsupported(call.span.start, "a call other than `console.log(...)`");
@@ -1546,21 +1773,41 @@ impl Lowerer<'_> {
             return Expr::CallMethod {
                 object: Box::new(object),
                 key: Box::new(key),
-                arguments: self.arguments(call),
+                arguments: self.arguments(&call.arguments),
                 text: self.callee_text(&call.callee),
             };
         }
         let callee = self.expression(&call.callee);
         Expr::Call {
             callee: Box::new(callee),
-            arguments: self.arguments(call),
+            arguments: self.arguments(&call.arguments),
             text: self.callee_text(&call.callee),
         }
     }
 
-    fn arguments(&mut self, call: &CallExpression<'_>) -> Vec<Expr> {
-        let mut args = Vec::with_capacity(call.arguments.len());
-        for argument in &call.arguments {
+    /// `new` builds only the error constructors, which make the same object as a call does.
+    fn new_expression(&mut self, new: &NewExpression<'_>) -> Expr {
+        let constructor = match new.callee.without_parentheses() {
+            Expression::Identifier(identifier)
+                if matches!(self.find(&identifier.name), Binding::Missing) =>
+            {
+                ErrorConstructor::from_name(&identifier.name)
+            }
+            _ => None,
+        };
+        let Some(constructor) = constructor else {
+            return self.unsupported(new.span.start, "`new`");
+        };
+        Expr::Call {
+            callee: Box::new(Expr::ErrorConstructor(constructor)),
+            arguments: self.arguments(&new.arguments),
+            text: constructor.name().to_owned(),
+        }
+    }
+
+    fn arguments(&mut self, arguments: &[Argument<'_>]) -> Vec<Expr> {
+        let mut args = Vec::with_capacity(arguments.len());
+        for argument in arguments {
             match argument {
                 Argument::SpreadElement(spread) => {
                     args.push(self.unsupported(spread.span.start, "a spread argument"));
@@ -1726,6 +1973,16 @@ fn var_names<'a>(statement: &'a Statement<'_>, names: &mut Vec<(&'a str, u32)>) 
             var_names(&statement.body, names);
         }
         Statement::LabeledStatement(statement) => var_names(&statement.body, names),
+        Statement::TryStatement(statement) => {
+            let blocks = std::iter::once(&statement.block)
+                .chain(statement.handler.as_ref().map(|handler| &handler.body))
+                .chain(&statement.finalizer);
+            for block in blocks {
+                for statement in &block.body {
+                    var_names(statement, names);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -2104,7 +2361,6 @@ mod tests {
             ("((a, [b]) => a);", "destructuring"),
             ("(function () { arguments; });", "`arguments`"),
             ("class A {}", "a class declaration"),
-            ("throw 1;", "`throw`"),
             ("var t; t`a`;", "a tagged template"),
             ("var o; o?.length;", "optional chaining"),
             ("1n;", "a BigInt literal"),
@@ -2131,6 +2387,9 @@ mod tests {
             ("let [a] = 1;", "destructuring"),
             ("this;", "`this`"),
             ("new Object();", "`new`"),
+            ("var E; new E();", "`new`"),
+            ("let TypeError; new TypeError();", "`new`"),
+            ("try {} catch ([e]) {}", "destructuring"),
             ("import a from 'a';", "an `import` declaration"),
             ("export const b = 1;", "an `export` declaration"),
         ] {
@@ -2150,7 +2409,7 @@ mod tests {
     }
 
     #[test]
-    fn undeclared_names_are_errors_that_name_them() {
+    fn undeclared_globals_and_writes_are_errors_that_name_them() {
         let (line, column, message) = only_error("1;\n  Math;");
 
         assert_eq!((line, column), (2, 3));
@@ -2168,6 +2427,125 @@ mod tests {
                 "`Object` is not supported yet: it is not declared in this file"
             );
         }
+        for name in [
+            "parseInt",
+            "globalThis",
+            "require",
+            "SyntaxError",
+            "arguments",
+        ] {
+            assert_eq!(
+                only_error(&format!("{name};")).2,
+                format!("`{name}` is not supported yet: it is not declared in this file")
+            );
+        }
+        assert_eq!(
+            only_error("typeof Math;").2,
+            "`Math` is not supported yet: it is not declared in this file"
+        );
+    }
+
+    #[test]
+    fn reading_any_other_undeclared_name_throws_and_typeof_gives_undefined() {
+        assert_eq!(
+            body("x; (function () { return y; });"),
+            [
+                "expr (undeclared x)",
+                "expr (function #0)",
+                "function #0",
+                "body",
+                "return (undeclared y)"
+            ]
+        );
+        assert_eq!(
+            body("typeof x; typeof (y); typeof undefined; var v; typeof v;"),
+            [
+                "expr \"undefined\"",
+                "expr \"undefined\"",
+                "expr (typeof undefined)",
+                "expr (typeof (load $0:v))"
+            ]
+        );
+    }
+
+    #[test]
+    fn error_constructors_are_globals_that_new_calls() {
+        assert_eq!(
+            body("Error; new TypeError('m'); RangeError(1); new (ReferenceError)(); typeof Error;"),
+            [
+                "expr Error",
+                "expr (call TypeError \"m\")",
+                "expr (call RangeError 1)",
+                "expr (call ReferenceError)",
+                "expr (typeof Error)"
+            ]
+        );
+        assert_eq!(
+            body("var Error = 1; Error;"),
+            ["expr (store $0:Error 1)", "expr (load $0:Error)"]
+        );
+    }
+
+    #[test]
+    fn throw_and_try_lower_to_their_own_statements() {
+        assert_eq!(
+            text("try { throw 1; } catch (e) { e; } finally { 2; }"),
+            "slots\n  $0 let e\nbody\n  try\n    throw 1\n  catch\n    init $0:e caught\n    expr (load $0:e)\n  \
+             finally\n    expr 2\n"
+        );
+        assert_eq!(body("try {} catch { 1; }"), ["try", "catch", "expr 1"]);
+        assert_eq!(body("try { 1; } finally {}"), ["try", "expr 1", "finally"]);
+    }
+
+    #[test]
+    fn a_captured_catch_variable_gets_a_cell_before_it_is_initialized() {
+        assert_eq!(
+            body("try {} catch (e) { (() => e); }"),
+            [
+                "try",
+                "catch",
+                "cell $0:e",
+                "init $0:e caught",
+                "expr (function #0)",
+                "function #0",
+                "captures $0:e",
+                "body",
+                "return (load-checked $0:e)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_var_in_try_catch_or_finally_is_hoisted() {
+        assert_eq!(
+            text("a; b; c; try { var a; } catch { var b; } finally { var c; }"),
+            "slots\n  $0 var a\n  $1 var b\n  $2 var c\nbody\n  expr (load $0:a)\n  expr (load $1:b)\n  \
+             expr (load $2:c)\n  try\n  catch\n  finally\n"
+        );
+        assert_eq!(
+            only_error("{ let a; try { var a; } catch {} }").2,
+            "`a` has already been declared"
+        );
+    }
+
+    #[test]
+    fn a_declaration_with_the_name_of_its_catch_parameter_is_an_error() {
+        assert_eq!(
+            only_error("try {} catch (e) { let e = 2; }"),
+            (1, 24, "`e` has already been declared".to_owned())
+        );
+        assert_eq!(
+            only_error("try {} catch (e) { if (e) { var e = 2; } }"),
+            (
+                1,
+                33,
+                "a `var` with the name of its catch parameter is not supported yet".to_owned()
+            )
+        );
+        assert_eq!(
+            body("try {} catch (e) { { let e = 1; } var f; }"),
+            ["try", "catch", "init $1:e caught", "block", "init $2:e 1"]
+        );
     }
 
     #[test]
@@ -2203,14 +2581,14 @@ mod tests {
 
     #[test]
     fn right_hand_side_of_a_rejected_assignment_is_still_checked() {
-        let errors = errors("const c = 1;\nc = q;\nr = 1n;\n");
+        let errors = errors("const c = 1;\nc = Math;\nr = 1n;\n");
         let messages: Vec<&str> = errors.iter().map(|error| error.message.as_str()).collect();
 
         assert_eq!(
             messages,
             [
                 "cannot assign to `c` because it is a constant",
-                "`q` is not supported yet: it is not declared in this file",
+                "`Math` is not supported yet: it is not declared in this file",
                 "`r` is not supported yet: it is not declared in this file",
                 "a BigInt literal is not supported yet"
             ]
@@ -2357,8 +2735,8 @@ mod tests {
     #[test]
     fn a_name_declared_in_a_block_is_not_visible_after_it() {
         assert_eq!(
-            only_error("{ let a; }\na;").2,
-            "`a` is not supported yet: it is not declared in this file"
+            body("{ let a; }\na;"),
+            ["block", "init $0:a undefined", "expr (undeclared a)"]
         );
     }
 

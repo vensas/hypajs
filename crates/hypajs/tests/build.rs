@@ -260,6 +260,58 @@ fn a_missing_configured_clang_is_named() {
 }
 
 #[test]
+fn an_uncaught_exception_prints_uncaught_and_the_error_and_exits_with_1() {
+    let output = build_and_run(
+        "uncaught",
+        &Path::new(PROGRAMS).join("exceptions-uncaught.js"),
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "before\nfinally runs before the uncaught throw\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "Uncaught TypeError: boom\n"
+    );
+}
+
+#[test]
+fn reading_an_undeclared_variable_is_an_uncaught_reference_error() {
+    let output = build_and_run(
+        "undeclared",
+        &Path::new(PROGRAMS).join("exceptions-undeclared.js"),
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "Uncaught ReferenceError: missing is not defined\n"
+    );
+}
+
+#[test]
+fn an_uncaught_value_prints_as_console_log_inspects_it() {
+    for (name, source, expected) in [
+        ("object", "throw { a: 1 };\n", "Uncaught { a: 1 }\n"),
+        ("string", "throw 'text';\n", "Uncaught 'text'\n"),
+        ("empty-message", "throw new Error();\n", "Uncaught Error\n"),
+        (
+            "rethrown",
+            "try { null.x; } finally { console.log('cleanup'); }\n",
+            "Uncaught TypeError: Cannot read properties of null (reading 'x')\n",
+        ),
+    ] {
+        let source = write_source(&format!("uncaught-{name}.js"), source);
+        let output = build_and_run("uncaught-value", &source);
+
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), expected, "{name}");
+    }
+}
+
+#[test]
 fn deeply_nested_expression_is_built_without_a_crash() {
     const DEPTH: usize = 10_000;
     let source = write_source(

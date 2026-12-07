@@ -1,12 +1,13 @@
 use hypajs_runtime::{
     JsString, TypeOf, Value, hypajs_add, hypajs_argument, hypajs_call, hypajs_call_method,
-    hypajs_capture, hypajs_console_log, hypajs_define_named_property, hypajs_define_property,
-    hypajs_delete_property, hypajs_div, hypajs_get_property, hypajs_greater_equal,
-    hypajs_greater_than, hypajs_has_property, hypajs_init_prototype, hypajs_iterate,
-    hypajs_iterator_step, hypajs_iterator_value, hypajs_less_equal, hypajs_less_than,
-    hypajs_loose_equals, hypajs_mul, hypajs_neg, hypajs_new_array, hypajs_new_cell,
-    hypajs_new_function, hypajs_new_object, hypajs_object_prototype, hypajs_rem,
-    hypajs_set_property, hypajs_strict_equals, hypajs_sub, hypajs_to_boolean, hypajs_to_number,
+    hypajs_capture, hypajs_catch, hypajs_console_log, hypajs_define_named_property,
+    hypajs_define_property, hypajs_delete_property, hypajs_div, hypajs_error_constructor,
+    hypajs_get_property, hypajs_greater_equal, hypajs_greater_than, hypajs_has_property,
+    hypajs_init_prototype, hypajs_iterate, hypajs_iterator_step, hypajs_iterator_value,
+    hypajs_less_equal, hypajs_less_than, hypajs_loose_equals, hypajs_mul, hypajs_neg,
+    hypajs_new_array, hypajs_new_cell, hypajs_new_function, hypajs_new_object,
+    hypajs_object_prototype, hypajs_rem, hypajs_set_property, hypajs_strict_equals, hypajs_sub,
+    hypajs_throw, hypajs_throw_not_defined, hypajs_throw_tdz, hypajs_to_boolean, hypajs_to_number,
     hypajs_to_number_value, hypajs_to_string, hypajs_typeof, hypajs_typeof_value,
 };
 
@@ -269,14 +270,17 @@ fn objects_made_through_the_c_abi_read_write_and_delete_properties() {
     hypajs_define_property(parent, string("inherited"), int(1));
     hypajs_init_prototype(object, parent);
     hypajs_define_property(object, int(0), int(2));
-    hypajs_set_property(object, string("x"), int(3));
+    assert_eq!(hypajs_set_property(object, string("x"), int(3)), int(3));
 
     assert_eq!(hypajs_get_property(object, string("inherited")), int(1));
     assert_eq!(hypajs_get_property(object, string("0")), int(2));
     assert_eq!(hypajs_get_property(object, string("x")), int(3));
-    assert!(hypajs_has_property(string("inherited"), object));
-    assert!(hypajs_delete_property(object, string("x")));
-    assert!(!hypajs_has_property(string("x"), object));
+    assert_eq!(
+        hypajs_has_property(string("inherited"), object),
+        Value::TRUE
+    );
+    assert_eq!(hypajs_delete_property(object, string("x")), Value::TRUE);
+    assert_eq!(hypajs_has_property(string("x"), object), Value::FALSE);
     assert_eq!(hypajs_typeof(object), TypeOf::Object);
 
     hypajs_init_prototype(object, int(1));
@@ -322,4 +326,70 @@ fn an_array_made_through_the_c_abi_is_pushed_and_iterated() {
     assert_eq!(seen, [int(1), Value::UNDEFINED, int(3)]);
     assert_eq!(get_length(array), int(3));
     assert_text(hypajs_to_string(array), "1,,3");
+}
+
+fn caught_text(result: Value) -> String {
+    assert_eq!(result, Value::EXCEPTION);
+    hypajs_runtime::uncaught_text(hypajs_catch())
+}
+
+#[test]
+fn a_thrown_value_is_pending_until_it_is_caught() {
+    hypajs_throw(int(5));
+
+    assert_eq!(hypajs_catch(), int(5));
+}
+
+#[test]
+fn runtime_errors_are_thrown_as_error_objects() {
+    let text = "x";
+
+    assert_eq!(
+        caught_text(unsafe { hypajs_call(int(1), std::ptr::null(), 0, text.as_ptr(), 1) }),
+        "TypeError: x is not a function"
+    );
+    assert_eq!(
+        caught_text(hypajs_get_property(Value::UNDEFINED, string("a"))),
+        "TypeError: Cannot read properties of undefined (reading 'a')"
+    );
+    assert_eq!(
+        caught_text(hypajs_set_property(Value::NULL, string("a"), int(1))),
+        "TypeError: Cannot set properties of null (setting 'a')"
+    );
+    assert_eq!(
+        caught_text(hypajs_has_property(string("a"), int(1))),
+        "TypeError: Cannot use 'in' operator to search for 'a' in 1"
+    );
+    assert_eq!(
+        caught_text(unsafe { hypajs_iterate(int(1), text.as_ptr(), 1) }),
+        "TypeError: x is not iterable"
+    );
+    unsafe { hypajs_throw_tdz(text.as_ptr(), 1) };
+    assert_eq!(
+        caught_text(Value::EXCEPTION),
+        "ReferenceError: Cannot access 'x' before initialization"
+    );
+    unsafe { hypajs_throw_not_defined(text.as_ptr(), 1) };
+    assert_eq!(
+        caught_text(Value::EXCEPTION),
+        "ReferenceError: x is not defined"
+    );
+}
+
+#[test]
+fn error_constructors_are_numbered_functions() {
+    let text = "TypeError";
+    let message = [string("boom")];
+    let constructor = hypajs_error_constructor(1);
+
+    let error = unsafe { hypajs_call(constructor, message.as_ptr(), 1, text.as_ptr(), text.len()) };
+
+    assert_eq!(hypajs_typeof(constructor), TypeOf::Function);
+    assert_text(
+        hypajs_get_property(constructor, string("name")),
+        "TypeError",
+    );
+    assert_text(hypajs_get_property(error, string("name")), "TypeError");
+    assert_text(hypajs_get_property(error, string("message")), "boom");
+    assert_eq!(hypajs_error_constructor(1), constructor);
 }

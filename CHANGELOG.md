@@ -55,5 +55,11 @@
   exists. `console.log` prints arrays like Node, with empty items, extra properties, columns for more than six
   entries and at most 100 elements. An array converts to a string by joining its elements with `,`. An invalid
   `length` and `for`-`of` over a value that is not iterable throw an uncaught RangeError or TypeError.
+- Add exceptions: `throw`, `try`/`catch`/`finally` and the `Error`, `TypeError`, `RangeError` and `ReferenceError`
+  constructors, also with `new`. Runtime errors are now error objects that `catch` receives instead of ending the
+  program at once; an uncaught exception still prints `Uncaught` and the error on stderr and exits 1. Exceptions use
+  an error flag: a call that throws returns a marker value that its caller checks. Reading an undeclared variable
+  throws a ReferenceError at run time instead of failing the build, unless it names a Node global that hypajs does not
+  have yet. `console.log` prints an error as `[TypeError: message]`.
 - CI checks pull requests on Linux only and checks pushes to `main` and manual runs on Linux and macOS. Each
   check times out after 30 minutes.

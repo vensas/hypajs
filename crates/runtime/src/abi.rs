@@ -1,10 +1,14 @@
 //! The functions compiled code calls. Each forwards to the Rust function of the same name.
+//!
+//! A function that can throw returns a value; when it throws, that value is [`Value::EXCEPTION`] and the thrown
+//! value is pending until `hypajs_catch` takes it.
 
 use std::io::{self, Write};
 
 use crate::array::{Array, ArrayIterator};
 use crate::convert::{self, TypeOf};
-use crate::error::JsError;
+use crate::error::{self, ErrorKind, JsError};
+use crate::exception::{self, raise, raise_error};
 use crate::function::{self, Cell, Code, Function};
 use crate::object::{self, Object, PropertyKey};
 use crate::value::{Kind, Value};
@@ -36,35 +40,38 @@ pub extern "C" fn hypajs_to_string(value: Value) -> Value {
     Value::from_string(convert::to_string(value))
 }
 
-/// Throws an uncaught RangeError when a concatenation exceeds the maximum string length.
+/// Throws a RangeError when a concatenation exceeds the maximum string length.
 #[unsafe(no_mangle)]
 pub extern "C" fn hypajs_add(left: Value, right: Value) -> Value {
-    ops::add(left, right).unwrap_or_else(|error| error.throw())
+    ops::add(left, right).unwrap_or_else(raise_error)
 }
 
-/// Throws an uncaught TypeError when `object` is undefined or null.
+/// Throws a TypeError when `object` is undefined or null.
 #[unsafe(no_mangle)]
 pub extern "C" fn hypajs_get_property(object: Value, key: Value) -> Value {
-    ops::get_property(object, key).unwrap_or_else(|error| error.throw())
+    ops::get_property(object, key).unwrap_or_else(raise_error)
 }
 
-/// `object[key] = value`. Throws an uncaught TypeError when `object` is undefined or null, or when the write would
-/// make a prototype chain cyclic.
+/// `object[key] = value`; returns `value`. Throws a TypeError when `object` is undefined or null, or when the write
+/// would make a prototype chain cyclic.
 #[unsafe(no_mangle)]
-pub extern "C" fn hypajs_set_property(object: Value, key: Value, value: Value) {
-    ops::set_property(object, key, value).unwrap_or_else(|error| error.throw())
+pub extern "C" fn hypajs_set_property(object: Value, key: Value, value: Value) -> Value {
+    match ops::set_property(object, key, value) {
+        Ok(()) => value,
+        Err(error) => raise_error(error),
+    }
 }
 
-/// `delete object[key]`. Throws an uncaught TypeError when `object` is undefined or null.
+/// `delete object[key]` as a boolean value. Throws a TypeError when `object` is undefined or null.
 #[unsafe(no_mangle)]
-pub extern "C" fn hypajs_delete_property(object: Value, key: Value) -> bool {
-    ops::delete_property(object, key).unwrap_or_else(|error| error.throw())
+pub extern "C" fn hypajs_delete_property(object: Value, key: Value) -> Value {
+    ops::delete_property(object, key).map_or_else(raise_error, Value::from_bool)
 }
 
-/// `key in object`. Throws an uncaught TypeError when `object` is no object.
+/// `key in object` as a boolean value. Throws a TypeError when `object` is no object.
 #[unsafe(no_mangle)]
-pub extern "C" fn hypajs_has_property(key: Value, object: Value) -> bool {
-    ops::has_property(key, object).unwrap_or_else(|error| error.throw())
+pub extern "C" fn hypajs_has_property(key: Value, object: Value) -> Value {
+    ops::has_property(key, object).map_or_else(raise_error, Value::from_bool)
 }
 
 /// Allocates an empty object whose prototype is `Object.prototype`.
@@ -134,8 +141,8 @@ pub unsafe extern "C" fn hypajs_new_array(values: *const Value, count: usize) ->
     Array::from_values(values).as_value()
 }
 
-/// The iterator of a `for`-`of` loop over `value`. Throws an uncaught TypeError when `value` is not iterable; `text`
-/// names it in the message.
+/// The iterator of a `for`-`of` loop over `value`. Throws a TypeError when `value` is not iterable; `text` names it
+/// in the message.
 ///
 /// # Safety
 ///
@@ -146,7 +153,10 @@ pub unsafe extern "C" fn hypajs_iterate(value: Value, text: *const u8, length: u
         Some(iterator) => iterator.as_value(),
         None => {
             let text = unsafe { std::slice::from_raw_parts(text, length) };
-            JsError::TypeError(format!("{} is not iterable", String::from_utf8_lossy(text))).throw()
+            raise_error(JsError::TypeError(format!(
+                "{} is not iterable",
+                String::from_utf8_lossy(text)
+            )))
         }
     }
 }
@@ -246,23 +256,62 @@ pub unsafe extern "C" fn hypajs_console_log(values: *const Value, count: usize) 
     } else {
         unsafe { std::slice::from_raw_parts(values, count) }
     };
-    // Exceptions do not exist yet, so a failed write cannot be thrown; the program keeps running.
+    // A failed write is not thrown; the program keeps running.
     let _ = io::stdout()
         .lock()
         .write_all(print::console_log_line(values).as_bytes());
 }
 
-/// Throws the ReferenceError of an access to a `let` or `const` before its declaration ran. Exceptions do not
-/// exist yet, so the error is always uncaught: it is printed and the process exits with status 1, as in Node.
+/// Throws the ReferenceError of an access to a `let` or `const` before its declaration ran.
 ///
 /// # Safety
 ///
 /// `name` points to `length` bytes of UTF-8.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hypajs_throw_tdz(name: *const u8, length: usize) -> ! {
+pub unsafe extern "C" fn hypajs_throw_tdz(name: *const u8, length: usize) {
     let name = unsafe { std::slice::from_raw_parts(name, length) };
     let name = String::from_utf8_lossy(name);
-    JsError::ReferenceError(format!("Cannot access '{name}' before initialization")).throw()
+    raise_error(JsError::ReferenceError(format!(
+        "Cannot access '{name}' before initialization"
+    )));
+}
+
+/// Throws the ReferenceError of reading a variable that no scope declares.
+///
+/// # Safety
+///
+/// `name` points to `length` bytes of UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hypajs_throw_not_defined(name: *const u8, length: usize) {
+    let name = unsafe { std::slice::from_raw_parts(name, length) };
+    let name = String::from_utf8_lossy(name);
+    raise_error(JsError::ReferenceError(format!("{name} is not defined")));
+}
+
+/// `throw value`: makes `value` the pending exception.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_throw(value: Value) {
+    raise(value);
+}
+
+/// Takes the pending exception, which a `catch` or `finally` block receives.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_catch() -> Value {
+    exception::take_exception().expect("compiled code catches only after a throw")
+}
+
+/// Prints the pending exception as uncaught on stderr and exits with status 1.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_report_uncaught() -> ! {
+    exception::report_uncaught(hypajs_catch())
+}
+
+/// The error constructor numbered `kind` in [`ErrorKind`].
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_error_constructor(kind: u64) -> Value {
+    error::error_constructor(
+        ErrorKind::from_index(kind).expect("compiled code names a known error kind"),
+    )
 }
 
 /// Allocates a function object. `name` and `source` are strings; the name is empty for an anonymous function. The
@@ -323,8 +372,8 @@ pub unsafe extern "C" fn hypajs_argument(
     }
 }
 
-/// Calls `callee` with `count` arguments. Throws an uncaught TypeError when `callee` is not a function; `text` names
-/// the callee in its message.
+/// Calls `callee` with `count` arguments. Throws a TypeError when `callee` is not a function; `text` names the callee
+/// in its message.
 ///
 /// # Safety
 ///
@@ -340,8 +389,8 @@ pub unsafe extern "C" fn hypajs_call(
     unsafe { hypajs_call_method(callee, Value::UNDEFINED, arguments, count, text, length) }
 }
 
-/// Calls `callee` with `this` and `count` arguments, as `this.key(...)` does with the value of `this.key`. Throws an
-/// uncaught TypeError when `callee` is not a function; `text` names the callee in its message.
+/// Calls `callee` with `this` and `count` arguments, as `this.key(...)` does with the value of `this.key`. Throws a
+/// TypeError when `callee` is not a function; `text` names the callee in its message.
 ///
 /// # Safety
 ///
@@ -359,11 +408,10 @@ pub unsafe extern "C" fn hypajs_call_method(
         Some(function) => unsafe { function.call_with_this(this, arguments, count) },
         None => {
             let text = unsafe { std::slice::from_raw_parts(text, length) };
-            JsError::TypeError(format!(
+            raise_error(JsError::TypeError(format!(
                 "{} is not a function",
                 String::from_utf8_lossy(text)
-            ))
-            .throw()
+            )))
         }
     }
 }
