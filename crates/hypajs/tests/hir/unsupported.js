@@ -1,4 +1,6 @@
 let a = 1n;
-if (a) {}
+switch (a) {}
 function f() {}
 console.log(a && 1, 2 ** 3, [a], f(), Math);
+for (const k in a) {}
+a ??= 1;

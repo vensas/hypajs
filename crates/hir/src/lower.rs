@@ -3,19 +3,25 @@ use std::collections::HashMap;
 use hypajs_parser::SourceError;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression,
-    BinaryOperator, BindingPattern, CallExpression, Expression, IdentifierReference, Program,
-    SimpleAssignmentTarget, Statement, TemplateLiteral, UnaryExpression, UnaryOperator,
-    UpdateExpression, UpdateOperator, VariableDeclaration, VariableDeclarationKind,
+    BinaryOperator, BindingPattern, CallExpression, Expression, ForStatement, ForStatementInit,
+    IdentifierReference, LabelIdentifier, LogicalOperator, Program, SimpleAssignmentTarget,
+    Statement, TemplateLiteral, UnaryExpression, UnaryOperator, UpdateExpression, UpdateOperator,
+    VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_span::GetSpan;
 
-use crate::hir::{self, BinaryOp, Expr, Slot, SlotId, SlotKind, Stmt, UnaryOp};
+use crate::hir::{
+    self, BinaryOp, Expr, LogicalOp, Slot, SlotId, SlotKind, Stmt, TargetId, UnaryOp,
+};
 
 // Non-writable properties of the global object: a script cannot rebind them.
 const GLOBAL_CONSTANTS: [&str; 3] = ["undefined", "NaN", "Infinity"];
 
 pub(crate) fn lower_program(program: &Program<'_>) -> Result<hir::Program, Vec<SourceError>> {
-    let mut lowerer = Lowerer::default();
+    let mut lowerer = Lowerer {
+        scopes: vec![Scope::new()],
+        ..Lowerer::default()
+    };
     lowerer.declare(&program.body);
     let body = lowerer.statements(&program.body);
     if lowerer.errors.is_empty() {
@@ -28,26 +34,44 @@ pub(crate) fn lower_program(program: &Program<'_>) -> Result<hir::Program, Vec<S
     }
 }
 
+/// The program's scope holds every `var` and the top-level `let` and `const` declarations; the scope of a block or
+/// a `for` header holds its own `let` and `const` declarations.
+type Scope = HashMap<String, SlotId>;
+
+/// An enclosing statement that `break` (and, for a loop, `continue`) can jump to.
+struct Target {
+    id: TargetId,
+    labels: Vec<String>,
+    is_loop: bool,
+}
+
 #[derive(Default)]
 struct Lowerer {
     slots: Vec<Slot>,
     initialized: Vec<bool>,
-    names: HashMap<String, SlotId>,
+    scopes: Vec<Scope>,
+    targets: Vec<Target>,
+    next_target: u32,
     errors: Vec<SourceError>,
 }
 
 impl Lowerer {
+    /// Declares the program's names in source order: its top-level declarations and every `var`, which is hoisted
+    /// out of blocks and loops.
     fn declare(&mut self, statements: &[Statement<'_>]) {
         for statement in statements {
-            let Statement::VariableDeclaration(declaration) = statement else {
-                continue;
-            };
-            let Some(kind) = slot_kind(declaration.kind) else {
-                continue;
-            };
-            for declarator in &declaration.declarations {
-                if let BindingPattern::BindingIdentifier(id) = &declarator.id {
-                    self.declare_name(id.name.as_str(), kind, id.span.start);
+            if let Statement::VariableDeclaration(declaration) = statement {
+                let Some(kind) = slot_kind(declaration.kind) else {
+                    continue;
+                };
+                for (name, offset) in bound_names(declaration) {
+                    self.declare_name(name, kind, offset);
+                }
+            } else {
+                let mut names = Vec::new();
+                var_names(statement, &mut names);
+                for (name, offset) in names {
+                    self.declare_name(name, SlotKind::Var, offset);
                 }
             }
         }
@@ -57,17 +81,66 @@ impl Lowerer {
         if GLOBAL_CONSTANTS.contains(&name) {
             self.unsupported(offset, &format!("declaring the global constant `{name}`"));
         }
-        match self.names.get(name) {
+        match self.scopes[0].get(name) {
             Some(&existing) => {
                 if kind != SlotKind::Var || self.slots[existing.index()].kind != SlotKind::Var {
-                    self.error(offset, format!("`{name}` has already been declared"));
+                    self.already_declared(name, offset);
                 }
             }
             None => {
                 let slot = self.new_slot(kind, Some(name.to_owned()));
-                self.names.insert(name.to_owned(), slot);
+                self.scopes[0].insert(name.to_owned(), slot);
             }
         }
+    }
+
+    fn already_declared(&mut self, name: &str, offset: u32) {
+        self.error(offset, format!("`{name}` has already been declared"));
+    }
+
+    /// Opens the scope of a block or a `for` header with the `let` and `const` names of `declarations`. A name
+    /// declared twice there, or also declared with `var` inside `statements`, is an error at the later declaration.
+    fn enter_scope(
+        &mut self,
+        declarations: &[&VariableDeclaration<'_>],
+        statements: &[&Statement<'_>],
+    ) {
+        let mut scope = Scope::new();
+        let mut offsets: HashMap<String, u32> = HashMap::new();
+        for declaration in declarations {
+            let Some(kind) = slot_kind(declaration.kind) else {
+                continue;
+            };
+            if kind == SlotKind::Var {
+                continue;
+            }
+            for (name, offset) in bound_names(declaration) {
+                if scope.contains_key(name) {
+                    self.already_declared(name, offset);
+                } else {
+                    let slot = self.new_slot(kind, Some(name.to_owned()));
+                    scope.insert(name.to_owned(), slot);
+                    offsets.insert(name.to_owned(), offset);
+                }
+            }
+        }
+        let mut vars = Vec::new();
+        for statement in statements {
+            var_names(statement, &mut vars);
+        }
+        for (name, offset) in vars {
+            if let Some(lexical_offset) = offsets.remove(name) {
+                self.already_declared(name, offset.max(lexical_offset));
+            }
+        }
+        self.scopes.push(scope);
+    }
+
+    fn lookup(&self, name: &str) -> Option<SlotId> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
     }
 
     fn new_slot(&mut self, kind: SlotKind, name: Option<String>) -> SlotId {
@@ -78,7 +151,14 @@ impl Lowerer {
     }
 
     fn error(&mut self, offset: u32, message: String) {
-        self.errors.push(SourceError { offset, message });
+        // A `var` that clashes with both a block's and the program's `let` is reported once.
+        if !self
+            .errors
+            .iter()
+            .any(|error| error.offset == offset && error.message == message)
+        {
+            self.errors.push(SourceError { offset, message });
+        }
     }
 
     fn unsupported(&mut self, offset: u32, construct: &str) -> Expr {
@@ -89,20 +169,298 @@ impl Lowerer {
     fn statements(&mut self, statements: &[Statement<'_>]) -> Vec<Stmt> {
         let mut body = Vec::new();
         for statement in statements {
-            match statement {
-                Statement::ExpressionStatement(statement) => {
-                    body.push(Stmt::Expr(self.expression(&statement.expression)));
-                }
-                Statement::EmptyStatement(_) => {}
-                Statement::VariableDeclaration(declaration) => {
-                    self.variable_declaration(declaration, &mut body);
-                }
-                _ => {
-                    self.unsupported(statement.span().start, statement_name(statement));
-                }
-            }
+            self.statement(statement, &mut body);
         }
         body
+    }
+
+    /// Lowers the statements of a block in the block's own scope.
+    fn block(&mut self, statements: &[Statement<'_>]) -> Vec<Stmt> {
+        let declarations: Vec<&VariableDeclaration<'_>> = statements
+            .iter()
+            .filter_map(|statement| match statement {
+                Statement::VariableDeclaration(declaration) => Some(&**declaration),
+                _ => None,
+            })
+            .collect();
+        let nested: Vec<&Statement<'_>> = statements.iter().collect();
+        self.enter_scope(&declarations, &nested);
+        let body = self.statements(statements);
+        self.scopes.pop();
+        body
+    }
+
+    /// Lowers the body of an `if`, a loop or a labeled statement; a block statement there lowers to its statements.
+    fn substatement(&mut self, statement: &Statement<'_>) -> Vec<Stmt> {
+        if let Statement::BlockStatement(block) = statement {
+            return self.block(&block.body);
+        }
+        let mut body = Vec::new();
+        self.statement(statement, &mut body);
+        body
+    }
+
+    fn statement(&mut self, statement: &Statement<'_>, body: &mut Vec<Stmt>) {
+        match statement {
+            Statement::ExpressionStatement(statement) => {
+                body.push(Stmt::Expr(self.expression(&statement.expression)));
+            }
+            Statement::EmptyStatement(_) => {}
+            Statement::VariableDeclaration(declaration) => {
+                self.variable_declaration(declaration, body);
+            }
+            Statement::BlockStatement(block) => {
+                let block = self.block(&block.body);
+                body.push(Stmt::Block {
+                    target: None,
+                    body: block,
+                });
+            }
+            Statement::IfStatement(statement) => {
+                let test = self.expression(&statement.test);
+                let consequent = self.substatement(&statement.consequent);
+                let alternate = statement
+                    .alternate
+                    .as_ref()
+                    .map(|alternate| self.substatement(alternate))
+                    .unwrap_or_default();
+                body.push(Stmt::If {
+                    test,
+                    consequent,
+                    alternate,
+                });
+            }
+            Statement::WhileStatement(_)
+            | Statement::DoWhileStatement(_)
+            | Statement::ForStatement(_) => self.loop_statement(statement, Vec::new(), body),
+            Statement::LabeledStatement(_) => self.labeled(statement, body),
+            Statement::BreakStatement(statement) => {
+                if let Some(target) =
+                    self.break_target(statement.label.as_ref(), statement.span.start)
+                {
+                    body.push(Stmt::Break(target));
+                }
+            }
+            Statement::ContinueStatement(statement) => {
+                if let Some(target) =
+                    self.continue_target(statement.label.as_ref(), statement.span.start)
+                {
+                    body.push(Stmt::Continue(target));
+                }
+            }
+            _ => {
+                self.unsupported(statement.span().start, statement_name(statement));
+            }
+        }
+    }
+
+    fn enter_target(&mut self, labels: Vec<String>, is_loop: bool) -> TargetId {
+        let id = TargetId(self.next_target);
+        self.next_target += 1;
+        self.targets.push(Target {
+            id,
+            labels,
+            is_loop,
+        });
+        id
+    }
+
+    /// `A: B: statement` gives `statement` both labels. A loop is its own target; any other statement becomes a
+    /// block that `break A` leaves.
+    fn labeled(&mut self, mut statement: &Statement<'_>, body: &mut Vec<Stmt>) {
+        let mut labels: Vec<String> = Vec::new();
+        while let Statement::LabeledStatement(labeled) = statement {
+            let name = labeled.label.name.as_str();
+            if labels.iter().any(|label| label == name) || self.find_label(name).is_some() {
+                self.error(
+                    labeled.label.span.start,
+                    format!("Label '{name}' has already been declared"),
+                );
+            }
+            labels.push(name.to_owned());
+            statement = &labeled.body;
+        }
+        match statement {
+            Statement::WhileStatement(_)
+            | Statement::DoWhileStatement(_)
+            | Statement::ForStatement(_) => self.loop_statement(statement, labels, body),
+            _ => {
+                let target = self.enter_target(labels, false);
+                let inner = self.substatement(statement);
+                self.targets.pop();
+                body.push(Stmt::Block {
+                    target: Some(target),
+                    body: inner,
+                });
+            }
+        }
+    }
+
+    fn find_label(&self, name: &str) -> Option<&Target> {
+        self.targets
+            .iter()
+            .rev()
+            .find(|target| target.labels.iter().any(|label| label == name))
+    }
+
+    fn innermost_loop(&self) -> Option<TargetId> {
+        self.targets
+            .iter()
+            .rev()
+            .find(|target| target.is_loop)
+            .map(|target| target.id)
+    }
+
+    fn break_target(
+        &mut self,
+        label: Option<&LabelIdentifier<'_>>,
+        offset: u32,
+    ) -> Option<TargetId> {
+        let Some(label) = label else {
+            let target = self.innermost_loop();
+            if target.is_none() {
+                self.error(offset, "Illegal break statement".to_owned());
+            }
+            return target;
+        };
+        self.labeled_target(label).map(|(id, _)| id)
+    }
+
+    fn continue_target(
+        &mut self,
+        label: Option<&LabelIdentifier<'_>>,
+        offset: u32,
+    ) -> Option<TargetId> {
+        let Some(label) = label else {
+            let target = self.innermost_loop();
+            if target.is_none() {
+                self.error(
+                    offset,
+                    "Illegal continue statement: no surrounding iteration statement".to_owned(),
+                );
+            }
+            return target;
+        };
+        let (id, is_loop) = self.labeled_target(label)?;
+        if !is_loop {
+            self.error(
+                offset,
+                format!(
+                    "Illegal continue statement: '{}' does not denote an iteration statement",
+                    label.name
+                ),
+            );
+            return None;
+        }
+        Some(id)
+    }
+
+    fn labeled_target(&mut self, label: &LabelIdentifier<'_>) -> Option<(TargetId, bool)> {
+        let name = label.name.as_str();
+        let found = self
+            .find_label(name)
+            .map(|target| (target.id, target.is_loop));
+        if found.is_none() {
+            self.error(label.span.start, format!("Undefined label '{name}'"));
+        }
+        found
+    }
+
+    /// The parts of a loop are lowered in source order, so a read of a `let` that comes before its declaration in
+    /// the source is checked. The body is a scope that every iteration enters afresh: its `init` statements run
+    /// again, so each iteration has its own `let` variables.
+    fn loop_statement(
+        &mut self,
+        statement: &Statement<'_>,
+        labels: Vec<String>,
+        body: &mut Vec<Stmt>,
+    ) {
+        match statement {
+            Statement::WhileStatement(statement) => {
+                let target = self.enter_target(labels, true);
+                let test = self.expression(&statement.test);
+                let inner = self.substatement(&statement.body);
+                self.targets.pop();
+                body.push(Stmt::Loop {
+                    target,
+                    test: Some(test),
+                    update: None,
+                    body: inner,
+                    test_first: true,
+                });
+            }
+            Statement::DoWhileStatement(statement) => {
+                let target = self.enter_target(labels, true);
+                let inner = self.substatement(&statement.body);
+                let test = self.expression(&statement.test);
+                self.targets.pop();
+                body.push(Stmt::Loop {
+                    target,
+                    test: Some(test),
+                    update: None,
+                    body: inner,
+                    test_first: false,
+                });
+            }
+            Statement::ForStatement(statement) => self.for_statement(statement, labels, body),
+            _ => unreachable!("only loops are lowered as loops"),
+        }
+    }
+
+    /// A `for` whose header declares `let` or `const` lowers to a block with the declaration and the loop.
+    fn for_statement(
+        &mut self,
+        statement: &ForStatement<'_>,
+        labels: Vec<String>,
+        body: &mut Vec<Stmt>,
+    ) {
+        let lexical = match &statement.init {
+            Some(ForStatementInit::VariableDeclaration(declaration))
+                if declaration.kind != VariableDeclarationKind::Var =>
+            {
+                Some(&**declaration)
+            }
+            _ => None,
+        };
+        if let Some(declaration) = lexical {
+            self.enter_scope(&[declaration], &[&statement.body]);
+        }
+        let mut header = Vec::new();
+        match &statement.init {
+            Some(ForStatementInit::VariableDeclaration(declaration)) => {
+                self.variable_declaration(declaration, &mut header);
+            }
+            Some(init) => {
+                if let Some(expression) = init.as_expression() {
+                    header.push(Stmt::Expr(self.expression(expression)));
+                }
+            }
+            None => {}
+        }
+        let target = self.enter_target(labels, true);
+        let test = statement.test.as_ref().map(|test| self.expression(test));
+        let update = statement
+            .update
+            .as_ref()
+            .map(|update| self.expression(update));
+        let inner = self.substatement(&statement.body);
+        self.targets.pop();
+        header.push(Stmt::Loop {
+            target,
+            test,
+            update,
+            body: inner,
+            test_first: true,
+        });
+        if lexical.is_some() {
+            self.scopes.pop();
+            body.push(Stmt::Block {
+                target: None,
+                body: header,
+            });
+        } else {
+            body.extend(header);
+        }
     }
 
     fn variable_declaration(
@@ -119,7 +477,13 @@ impl Lowerer {
                 self.unsupported(declarator.id.span().start, "destructuring");
                 continue;
             };
-            let Some(&slot) = self.names.get(id.name.as_str()) else {
+            let name = id.name.as_str();
+            let scope = if kind == SlotKind::Var {
+                self.scopes.first()
+            } else {
+                self.scopes.last()
+            };
+            let Some(slot) = scope.and_then(|scope| scope.get(name)).copied() else {
                 continue;
             };
             let value = declarator.init.as_ref().map(|init| self.expression(init));
@@ -178,10 +542,20 @@ impl Lowerer {
                     .collect(),
             ),
             Expression::CallExpression(call) => self.call(call),
-            Expression::LogicalExpression(logical) => {
-                let operator = format!("the `{}` operator", logical.operator.as_str());
-                self.unsupported(logical.span.start, &operator)
-            }
+            Expression::ConditionalExpression(conditional) => Expr::Conditional {
+                test: Box::new(self.expression(&conditional.test)),
+                consequent: Box::new(self.expression(&conditional.consequent)),
+                alternate: Box::new(self.expression(&conditional.alternate)),
+            },
+            Expression::LogicalExpression(logical) => Expr::Logical {
+                op: match logical.operator {
+                    LogicalOperator::And => LogicalOp::And,
+                    LogicalOperator::Or => LogicalOp::Or,
+                    LogicalOperator::Coalesce => LogicalOp::Nullish,
+                },
+                left: Box::new(self.expression(&logical.left)),
+                right: Box::new(self.expression(&logical.right)),
+            },
             _ => self.unsupported(expression.span().start, expression_name(expression)),
         }
     }
@@ -222,7 +596,7 @@ impl Lowerer {
 
     fn read(&mut self, identifier: &IdentifierReference<'_>) -> Expr {
         let name = identifier.name.as_str();
-        if let Some(&slot) = self.names.get(name) {
+        if let Some(slot) = self.lookup(name) {
             return Expr::Load {
                 slot,
                 tdz_check: self.in_tdz(slot),
@@ -394,7 +768,7 @@ impl Lowerer {
 
     fn writable_slot(&mut self, target: &IdentifierReference<'_>) -> Option<SlotId> {
         let name = target.name.as_str();
-        let Some(&slot) = self.names.get(name) else {
+        let Some(slot) = self.lookup(name) else {
             self.undeclared(target);
             return None;
         };
@@ -438,7 +812,7 @@ impl Lowerer {
                 .object
                 .without_parentheses()
                 .is_specific_id("console")
-            && !self.names.contains_key("console")
+            && self.lookup("console").is_none()
     }
 }
 
@@ -448,6 +822,54 @@ fn slot_kind(kind: VariableDeclarationKind) -> Option<SlotKind> {
         VariableDeclarationKind::Let => Some(SlotKind::Let),
         VariableDeclarationKind::Const => Some(SlotKind::Const),
         VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing => None,
+    }
+}
+
+/// The names a `var`, `let` or `const` declaration binds, with their offsets; destructuring is reported when the
+/// declaration is lowered.
+fn bound_names<'a>(
+    declaration: &'a VariableDeclaration<'_>,
+) -> impl Iterator<Item = (&'a str, u32)> {
+    declaration
+        .declarations
+        .iter()
+        .filter_map(|declarator| match &declarator.id {
+            BindingPattern::BindingIdentifier(id) => Some((id.name.as_str(), id.span.start)),
+            _ => None,
+        })
+}
+
+/// Collects the names that `var` declarations in `statement` and the statements nested in it bind, in source order.
+fn var_names<'a>(statement: &'a Statement<'_>, names: &mut Vec<(&'a str, u32)>) {
+    match statement {
+        Statement::VariableDeclaration(declaration)
+            if declaration.kind == VariableDeclarationKind::Var =>
+        {
+            names.extend(bound_names(declaration));
+        }
+        Statement::BlockStatement(block) => {
+            for statement in &block.body {
+                var_names(statement, names);
+            }
+        }
+        Statement::IfStatement(statement) => {
+            var_names(&statement.consequent, names);
+            if let Some(alternate) = &statement.alternate {
+                var_names(alternate, names);
+            }
+        }
+        Statement::WhileStatement(statement) => var_names(&statement.body, names),
+        Statement::DoWhileStatement(statement) => var_names(&statement.body, names),
+        Statement::ForStatement(statement) => {
+            if let Some(ForStatementInit::VariableDeclaration(declaration)) = &statement.init
+                && declaration.kind == VariableDeclarationKind::Var
+            {
+                names.extend(bound_names(declaration));
+            }
+            var_names(&statement.body, names);
+        }
+        Statement::LabeledStatement(statement) => var_names(&statement.body, names),
+        _ => {}
     }
 }
 
@@ -805,10 +1227,10 @@ mod tests {
     #[test]
     fn unsupported_constructs_are_errors_that_name_them() {
         for (source, construct) in [
-            ("if (1) {}", "an `if` statement"),
-            ("{ 1; }", "a block statement"),
-            ("while (0) {}", "a `while` loop"),
-            ("for (;;) {}", "a `for` loop"),
+            ("switch (1) {}", "a `switch` statement"),
+            ("var o; for (var k in o) {}", "a `for`-`in` loop"),
+            ("var o; for (var v of o) {}", "a `for`-`of` loop"),
+            ("L: for (var v of 1) {}", "a `for`-`of` loop"),
             ("function f() {}", "a function declaration"),
             ("class A {}", "a class declaration"),
             ("throw 1;", "`throw`"),
@@ -822,9 +1244,6 @@ mod tests {
             ("[1];", "an array literal"),
             ("({});", "an object literal"),
             ("() => 1;", "an arrow function"),
-            ("1 ? 2 : 3;", "the conditional operator `?:`"),
-            ("1 && 2;", "the `&&` operator"),
-            ("1 ?? 2;", "the `??` operator"),
             ("2 ** 3;", "the `**` operator"),
             ("1 | 2;", "the `|` operator"),
             ("1 << 2;", "the `<<` operator"),
@@ -832,6 +1251,8 @@ mod tests {
             ("var o; delete o;", "the `delete` operator"),
             ("var x; x **= 2;", "the `**=` operator"),
             ("var x; x ||= 2;", "the `||=` operator"),
+            ("var x; x &&= 2;", "the `&&=` operator"),
+            ("var x; x ??= 2;", "the `??=` operator"),
             ("console.error(1);", "a call other than `console.log(...)`"),
             ("console?.log(1);", "optional chaining"),
             ("console.log?.(1);", "optional chaining"),
@@ -899,7 +1320,7 @@ mod tests {
 
     #[test]
     fn every_error_is_reported_in_source_order() {
-        let errors = errors("if (1) {}\nconst c = 1;\nc = [1];\n");
+        let errors = errors("switch (1) {}\nconst c = 1;\nc = [1];\n");
         let positions: Vec<(usize, usize)> = errors
             .iter()
             .map(|error| {
@@ -980,5 +1401,184 @@ mod tests {
         let (_, _, message) = only_error("let a = ;");
 
         assert_eq!(message, "Unexpected token");
+    }
+
+    fn text(source: &str) -> String {
+        lower(source)
+            .unwrap_or_else(|errors| panic!("{source}: {errors:?}"))
+            .to_string()
+    }
+
+    fn messages(source: &str) -> Vec<(usize, usize, String)> {
+        errors(source)
+            .into_iter()
+            .map(|error| {
+                let position = error.position.expect("error has a position");
+                (position.line, position.column, error.message)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn if_lowers_its_branches_in_place() {
+        assert_eq!(
+            text("var a; if (a) a = 1; else { a = 2; } if (a) {}"),
+            "slots\n  $0 var a\nbody\n  if (load $0:a)\n    expr (store $0:a 1)\n  else\n    \
+             expr (store $0:a 2)\n  if (load $0:a)\n"
+        );
+    }
+
+    #[test]
+    fn loops_lower_to_one_loop_form() {
+        assert_eq!(
+            text("var i; while (i) i; do { i; } while (i); for (i = 0; i; i++) {} for (;;) {}"),
+            "slots\n  $0 var i\n  $1 temp\nbody\n  loop #0 while (load $0:i)\n    expr (load $0:i)\n  \
+             loop #1 do-while (load $0:i)\n    expr (load $0:i)\n  expr (store $0:i 0)\n  \
+             loop #2 while (load $0:i) update (sequence (store $1 (to-number (load $0:i))) \
+             (store $0:i (add (load $1) 1)) (load $1))\n  loop #3\n"
+        );
+    }
+
+    #[test]
+    fn a_for_with_a_let_header_is_a_block_around_the_loop() {
+        assert_eq!(
+            text("for (let i = 0; i < 2; ++i) { let i = 1; }"),
+            "slots\n  $0 let i\n  $1 let i\nbody\n  block\n    init $0:i 0\n    \
+             loop #0 while (lt (load $0:i) 2) update (store $0:i (add (to-number (load $0:i)) 1))\n      \
+             init $1:i 1\n"
+        );
+    }
+
+    #[test]
+    fn a_var_in_a_for_header_is_hoisted_to_the_program() {
+        assert_eq!(
+            text("i; for (var i = 0; ;) break;"),
+            "slots\n  $0 var i\nbody\n  expr (load $0:i)\n  expr (store $0:i 0)\n  loop #0\n    break #0\n"
+        );
+    }
+
+    #[test]
+    fn a_let_in_a_loop_body_is_initialized_in_every_iteration() {
+        assert_eq!(
+            text("while (1) { x; let x; x = 1; }"),
+            "slots\n  $0 let x\nbody\n  loop #0 while 1\n    expr (load-tdz $0:x)\n    \
+             init $0:x undefined\n    expr (store $0:x 1)\n"
+        );
+    }
+
+    #[test]
+    fn let_and_const_are_scoped_to_their_block() {
+        assert_eq!(
+            text("let a = 1; { a; const a = 2; a; { let a = 3; } } a;"),
+            "slots\n  $0 let a\n  $1 const a\n  $2 let a\nbody\n  init $0:a 1\n  block\n    \
+             expr (load-tdz $1:a)\n    init $1:a 2\n    expr (load $1:a)\n    block\n      init $2:a 3\n  \
+             expr (load $0:a)\n"
+        );
+    }
+
+    #[test]
+    fn a_var_in_a_block_is_hoisted_to_the_program() {
+        assert_eq!(
+            text("v; { var v = 1; if (v) { var w; } } w;"),
+            "slots\n  $0 var v\n  $1 var w\nbody\n  expr (load $0:v)\n  block\n    \
+             expr (store $0:v 1)\n    if (load $0:v)\n  expr (load $1:w)\n"
+        );
+    }
+
+    #[test]
+    fn a_name_declared_in_a_block_is_not_visible_after_it() {
+        assert_eq!(
+            only_error("{ let a; }\na;").2,
+            "`a` is not supported yet: it is not declared in this file"
+        );
+    }
+
+    #[test]
+    fn redeclarations_follow_block_scoping() {
+        for (source, line, column) in [
+            ("{ let a;\n  let a; }", 2, 7),
+            ("{ let a;\n  var a; }", 2, 7),
+            ("{ var a;\n  let a; }", 2, 7),
+            ("let a;\n{ var a; }", 2, 7),
+            ("{ var a; }\nlet a;", 2, 5),
+            ("{ let a;\n  { var a; } }", 2, 9),
+            ("for (let a;;) {\n  var a; }", 2, 7),
+            ("{ const a = 1;\n  if (1) { var a; } }", 2, 16),
+        ] {
+            assert_eq!(
+                messages(source),
+                [(line, column, "`a` has already been declared".to_owned())],
+                "{source}"
+            );
+        }
+        for source in [
+            "{ let a; } let a;",
+            "let a; { let a; }",
+            "{ let a; } { let a; }",
+            "{ let a; } var a;",
+            "for (let a;;) { let a; break; }",
+            "var a; { var a; }",
+        ] {
+            assert!(lower(source).is_ok(), "{source}");
+        }
+    }
+
+    #[test]
+    fn break_and_continue_jump_to_the_innermost_loop_or_their_label() {
+        assert_eq!(
+            text(
+                "outer: while (1) { inner: for (;;) { break; continue; break outer; continue outer; } }\n\
+                 block: { if (1) break block; }"
+            ),
+            "slots\nbody\n  loop #0 while 1\n    loop #1\n      break #1\n      continue #1\n      break #0\n      \
+             continue #0\n  block #2\n    if 1\n      break #2\n"
+        );
+    }
+
+    #[test]
+    fn several_labels_name_one_target() {
+        assert_eq!(
+            text("a: b: while (1) { continue a; break b; }"),
+            "slots\nbody\n  loop #0 while 1\n    continue #0\n    break #0\n"
+        );
+    }
+
+    #[test]
+    fn invalid_jumps_and_labels_are_errors() {
+        for (source, message) in [
+            ("break;", "Illegal break statement"),
+            ("L: { break; }", "Illegal break statement"),
+            (
+                "continue;",
+                "Illegal continue statement: no surrounding iteration statement",
+            ),
+            (
+                "L: { while (1) continue L; }",
+                "Illegal continue statement: 'L' does not denote an iteration statement",
+            ),
+            ("while (1) break M;", "Undefined label 'M'"),
+            ("while (1) continue M;", "Undefined label 'M'"),
+            ("L: { L: ; }", "Label 'L' has already been declared"),
+            ("L: L: ;", "Label 'L' has already been declared"),
+        ] {
+            let errors = messages(source);
+
+            assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+            assert_eq!(errors[0].2, message, "{source}");
+        }
+        assert!(lower("L: ; L: ;").is_ok());
+    }
+
+    #[test]
+    fn conditional_and_logical_operators_keep_their_operands() {
+        assert_eq!(
+            body("var a; a ? 1 : 2; a && 1; a || 2; a ?? 3;"),
+            [
+                "expr (cond (load $0:a) 1 2)",
+                "expr (and (load $0:a) 1)",
+                "expr (or (load $0:a) 2)",
+                "expr (nullish (load $0:a) 3)"
+            ]
+        );
     }
 }

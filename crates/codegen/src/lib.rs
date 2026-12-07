@@ -1,9 +1,10 @@
 //! Translates HIR to textual LLVM IR. Every JavaScript value is an `i64` holding the bits of a runtime `Value`, and
 //! every operation is a call into the runtime.
 
+use std::collections::HashMap;
 use std::fmt::{self, Write};
 
-use hypajs_hir::{BinaryOp, Expr, Program, SlotId, SlotKind, Stmt, UnaryOp};
+use hypajs_hir::{BinaryOp, Expr, LogicalOp, Program, SlotId, SlotKind, Stmt, TargetId, UnaryOp};
 use hypajs_runtime::{Encoding, HEADER_SIZE, Value};
 
 /// A HIR construct that the code generator cannot translate yet.
@@ -45,9 +46,7 @@ declare void @hypajs_throw_tdz(ptr, i64) noreturn
 /// Returns an LLVM module whose `main` function runs the program and returns 0.
 pub fn emit_ir(program: &Program) -> Result<String, CodegenError> {
     let mut emitter = Emitter::new(program);
-    for statement in &program.body {
-        emitter.statement(statement)?;
-    }
+    emitter.statements(&program.body)?;
     Ok(emitter.finish())
 }
 
@@ -72,6 +71,15 @@ struct Emitter<'a> {
     next_register: usize,
     next_block: usize,
     next_global: usize,
+    /// The basic block that instructions are appended to, for the incoming edges of `phi` instructions.
+    current_block: String,
+    targets: HashMap<TargetId, JumpTarget>,
+}
+
+/// Where `break` and `continue` to a target jump.
+struct JumpTarget {
+    break_block: String,
+    continue_block: Option<String>,
 }
 
 impl<'a> Emitter<'a> {
@@ -90,6 +98,8 @@ impl<'a> Emitter<'a> {
             next_register: 0,
             next_block: 0,
             next_global: 0,
+            current_block: "entry".to_owned(),
+            targets: HashMap::new(),
         }
     }
 
@@ -112,6 +122,41 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(self.body, "  {line}");
     }
 
+    fn block_name(&mut self, prefix: &str) -> String {
+        let name = format!("{prefix}.{}", self.next_block);
+        self.next_block += 1;
+        name
+    }
+
+    fn start_block(&mut self, name: &str) {
+        let _ = writeln!(self.body, "{name}:");
+        self.current_block = name.to_owned();
+    }
+
+    fn branch(&mut self, to: &str) {
+        self.line(format_args!("br label %{to}"));
+    }
+
+    fn branch_if(&mut self, condition: &str, if_true: &str, if_false: &str) {
+        self.line(format_args!(
+            "br i1 {condition}, label %{if_true}, label %{if_false}"
+        ));
+    }
+
+    /// Code after a jump never runs, but stays valid IR in a block without predecessors.
+    fn jump(&mut self, to: &str) {
+        self.branch(to);
+        let dead = self.block_name("dead");
+        self.start_block(&dead);
+    }
+
+    fn statements(&mut self, statements: &[Stmt]) -> Result<(), CodegenError> {
+        for statement in statements {
+            self.statement(statement)?;
+        }
+        Ok(())
+    }
+
     fn statement(&mut self, statement: &Stmt) -> Result<(), CodegenError> {
         match statement {
             Stmt::Init { slot, value } => {
@@ -121,7 +166,125 @@ impl<'a> Emitter<'a> {
             Stmt::Expr(expression) => {
                 self.expression(expression)?;
             }
+            Stmt::Block { target, body } => {
+                let Some(target) = target else {
+                    return self.statements(body);
+                };
+                let end = self.block_name("block.end");
+                self.targets.insert(
+                    *target,
+                    JumpTarget {
+                        break_block: end.clone(),
+                        continue_block: None,
+                    },
+                );
+                self.statements(body)?;
+                self.branch(&end);
+                self.start_block(&end);
+            }
+            Stmt::If {
+                test,
+                consequent,
+                alternate,
+            } => self.if_statement(test, consequent, alternate)?,
+            Stmt::Loop {
+                target,
+                test,
+                update,
+                body,
+                test_first,
+            } => self.loop_statement(*target, test.as_ref(), update.as_ref(), body, *test_first)?,
+            Stmt::Break(target) => {
+                let to = self.jump_target(*target)?.break_block.clone();
+                self.jump(&to);
+            }
+            Stmt::Continue(target) => {
+                let to = self
+                    .jump_target(*target)?
+                    .continue_block
+                    .clone()
+                    .ok_or_else(|| CodegenError {
+                        message: format!("`continue` to target #{} that is no loop", target.0),
+                    })?;
+                self.jump(&to);
+            }
         }
+        Ok(())
+    }
+
+    fn jump_target(&self, target: TargetId) -> Result<&JumpTarget, CodegenError> {
+        self.targets.get(&target).ok_or_else(|| CodegenError {
+            message: format!("a jump to target #{} outside of it", target.0),
+        })
+    }
+
+    /// Converts `value` to an `i1` with ToBoolean.
+    fn truthy(&mut self, value: &Expr) -> Result<String, CodegenError> {
+        let value = self.expression(value)?;
+        Ok(self.call_bool("hypajs_to_boolean", &[&value]))
+    }
+
+    fn if_statement(
+        &mut self,
+        test: &Expr,
+        consequent: &[Stmt],
+        alternate: &[Stmt],
+    ) -> Result<(), CodegenError> {
+        let condition = self.truthy(test)?;
+        let then = self.block_name("if.then");
+        let otherwise = (!alternate.is_empty()).then(|| self.block_name("if.else"));
+        let end = self.block_name("if.end");
+        self.branch_if(&condition, &then, otherwise.as_deref().unwrap_or(&end));
+        self.start_block(&then);
+        self.statements(consequent)?;
+        self.branch(&end);
+        if let Some(otherwise) = otherwise {
+            self.start_block(&otherwise);
+            self.statements(alternate)?;
+            self.branch(&end);
+        }
+        self.start_block(&end);
+        Ok(())
+    }
+
+    /// `continue` jumps to the `loop.continue` block, which runs the update and then the test.
+    fn loop_statement(
+        &mut self,
+        target: TargetId,
+        test: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &[Stmt],
+        test_first: bool,
+    ) -> Result<(), CodegenError> {
+        let head = self.block_name("loop.head");
+        let body_block = self.block_name("loop.body");
+        let next = self.block_name("loop.continue");
+        let end = self.block_name("loop.end");
+        self.targets.insert(
+            target,
+            JumpTarget {
+                break_block: end.clone(),
+                continue_block: Some(next.clone()),
+            },
+        );
+        self.branch(if test_first { &head } else { &body_block });
+        self.start_block(&head);
+        match test {
+            Some(test) => {
+                let condition = self.truthy(test)?;
+                self.branch_if(&condition, &body_block, &end);
+            }
+            None => self.branch(&body_block),
+        }
+        self.start_block(&body_block);
+        self.statements(body)?;
+        self.branch(&next);
+        self.start_block(&next);
+        if let Some(update) = update {
+            self.expression(update)?;
+        }
+        self.branch(&head);
+        self.start_block(&end);
         Ok(())
     }
 
@@ -166,6 +329,12 @@ impl<'a> Emitter<'a> {
                 let key = self.expression(key)?;
                 self.call_value("hypajs_get_property", &[&object, &key])
             }
+            Expr::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => self.conditional(test, consequent, alternate)?,
+            Expr::Logical { op, left, right } => self.logical(*op, left, right)?,
             Expr::Sequence(expressions) => {
                 let mut value = constant(Value::UNDEFINED.to_bits());
                 for expression in expressions {
@@ -178,6 +347,85 @@ impl<'a> Emitter<'a> {
                 constant(Value::UNDEFINED.to_bits())
             }
         })
+    }
+
+    fn conditional(
+        &mut self,
+        test: &Expr,
+        consequent: &Expr,
+        alternate: &Expr,
+    ) -> Result<String, CodegenError> {
+        let condition = self.truthy(test)?;
+        let then = self.block_name("cond.then");
+        let otherwise = self.block_name("cond.else");
+        let end = self.block_name("cond.end");
+        self.branch_if(&condition, &then, &otherwise);
+        self.start_block(&then);
+        let then_value = self.expression(consequent)?;
+        let then_end = self.current_block.clone();
+        self.branch(&end);
+        self.start_block(&otherwise);
+        let otherwise_value = self.expression(alternate)?;
+        let otherwise_end = self.current_block.clone();
+        self.branch(&end);
+        self.start_block(&end);
+        Ok(self.phi(&[(&then_value, &then_end), (&otherwise_value, &otherwise_end)]))
+    }
+
+    /// The right operand runs in its own block; the value is a `phi` of the left operand, when it decided the
+    /// result, and the right one.
+    fn logical(
+        &mut self,
+        op: LogicalOp,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<String, CodegenError> {
+        let left_value = self.expression(left)?;
+        let right_block = self.block_name("logical.right");
+        let end = self.block_name("logical.end");
+        match op {
+            LogicalOp::And => {
+                let truthy = self.call_bool("hypajs_to_boolean", &[&left_value]);
+                self.branch_if(&truthy, &right_block, &end);
+            }
+            LogicalOp::Or => {
+                let truthy = self.call_bool("hypajs_to_boolean", &[&left_value]);
+                self.branch_if(&truthy, &end, &right_block);
+            }
+            LogicalOp::Nullish => {
+                let is_undefined = self.register();
+                self.line(format_args!(
+                    "{is_undefined} = icmp eq i64 {left_value}, {}",
+                    constant(Value::UNDEFINED.to_bits())
+                ));
+                let is_null = self.register();
+                self.line(format_args!(
+                    "{is_null} = icmp eq i64 {left_value}, {}",
+                    constant(Value::NULL.to_bits())
+                ));
+                let nullish = self.register();
+                self.line(format_args!("{nullish} = or i1 {is_undefined}, {is_null}"));
+                self.branch_if(&nullish, &right_block, &end);
+            }
+        }
+        let left_end = self.current_block.clone();
+        self.start_block(&right_block);
+        let right_value = self.expression(right)?;
+        let right_end = self.current_block.clone();
+        self.branch(&end);
+        self.start_block(&end);
+        Ok(self.phi(&[(&left_value, &left_end), (&right_value, &right_end)]))
+    }
+
+    fn phi(&mut self, incoming: &[(&str, &str)]) -> String {
+        let register = self.register();
+        let incoming = incoming
+            .iter()
+            .map(|(value, block)| format!("[ {value}, %{block} ]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.line(format_args!("{register} = phi i64 {incoming}"));
+        register
     }
 
     fn store(&mut self, slot: SlotId, value: &str) {
@@ -317,7 +565,7 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// Code after the throw never runs, but stays valid IR in a block without predecessors.
+    /// Code after the throw never runs, like code after a jump.
     fn throw_tdz(&mut self, slot: SlotId) {
         let slot = self.program.slot(slot);
         debug_assert!(matches!(slot.kind, SlotKind::Let | SlotKind::Const));
@@ -335,8 +583,8 @@ impl<'a> Emitter<'a> {
             name.len()
         ));
         self.line(format_args!("unreachable"));
-        let _ = writeln!(self.body, "dead.{}:", self.next_block);
-        self.next_block += 1;
+        let dead = self.block_name("dead");
+        self.start_block(&dead);
     }
 }
 
@@ -575,5 +823,115 @@ mod tests {
         assert_eq!(escape("a b".as_bytes()), "a b");
         assert_eq!(escape("\"\\".as_bytes()), "\\22\\5C");
         assert_eq!(escape("é".as_bytes()), "\\C3\\A9");
+    }
+
+    #[test]
+    fn logical_and_evaluates_the_right_operand_in_its_own_block() {
+        let ir = ir("var a; a && console.log(1);");
+
+        assert!(
+            ir.contains(
+                "%r1 = call zeroext i1 @hypajs_to_boolean(i64 %r0)\n  \
+                 br i1 %r1, label %logical.right.0, label %logical.end.1\nlogical.right.0:\n"
+            ),
+            "{ir}"
+        );
+        assert!(
+            ir.contains(&format!(
+                "br label %logical.end.1\nlogical.end.1:\n  %r4 = phi i64 [ %r0, %entry ], [ {}, %logical.right.0 ]\n",
+                Value::UNDEFINED.to_bits() as i64
+            )),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn logical_or_skips_the_right_operand_when_the_left_is_truthy() {
+        let ir = ir("var a; a || 2;");
+
+        assert!(
+            ir.contains("br i1 %r1, label %logical.end.1, label %logical.right.0\n"),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn nullish_coalescing_compares_with_undefined_and_null() {
+        let ir = ir("var a; a ?? 2;");
+
+        assert!(
+            ir.contains(&format!(
+                "%r1 = icmp eq i64 %r0, {}\n  %r2 = icmp eq i64 %r0, {}\n  %r3 = or i1 %r1, %r2\n  \
+                 br i1 %r3, label %logical.right.0, label %logical.end.1\n",
+                Value::UNDEFINED.to_bits() as i64,
+                Value::NULL.to_bits() as i64
+            )),
+            "{ir}"
+        );
+        assert!(!ir.contains("call zeroext i1 @hypajs_to_boolean"), "{ir}");
+    }
+
+    #[test]
+    fn a_phi_names_the_block_where_a_nested_branch_ended() {
+        let ir = ir("var a; a ? (a && 1) : 2;");
+
+        assert!(
+            ir.contains("%r4 = phi i64 [ %r2, %cond.then.0 ], ["),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("%r5 = phi i64 [ %r4, %logical.end.4 ], ["),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn if_without_else_branches_to_its_end() {
+        let ir = ir("var a; if (a) a = 1;");
+
+        assert!(
+            ir.contains("br i1 %r1, label %if.then.0, label %if.end.1\nif.then.0:\n"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("br label %if.end.1\nif.end.1:\n  ret i32 0"),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_loop_tests_runs_the_body_and_jumps_back() {
+        let ir = ir("var i; while (i) { if (i) break; if (i) continue; }");
+
+        assert!(ir.contains("br label %loop.head.0\nloop.head.0:\n"), "{ir}");
+        assert!(
+            ir.contains("br i1 %r1, label %loop.body.1, label %loop.end.3\nloop.body.1:\n"),
+            "{ir}"
+        );
+        assert!(ir.contains("br label %loop.end.3\ndead."), "{ir}");
+        assert!(ir.contains("br label %loop.continue.2\ndead."), "{ir}");
+        assert!(
+            ir.contains("loop.continue.2:\n  br label %loop.head.0\nloop.end.3:\n"),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_do_while_loop_enters_the_body_first() {
+        let ir = ir("var i; do i; while (i);");
+
+        assert!(ir.contains("br label %loop.body.1\nloop.head.0:\n"), "{ir}");
+        assert!(
+            ir.contains("loop.continue.2:\n  br label %loop.head.0\n"),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn break_from_a_labeled_block_jumps_to_its_end() {
+        let ir = ir("var a; L: { if (a) break L; a; }");
+
+        assert!(ir.contains("br label %block.end.0\ndead."), "{ir}");
+        assert!(ir.contains("br label %block.end.0\nblock.end.0:\n"), "{ir}");
     }
 }
