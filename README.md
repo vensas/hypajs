@@ -3,10 +3,10 @@
 An ahead-of-time compiler that turns JavaScript and TypeScript into native binaries, built for low memory use and
 high execution speed.
 
-Status: `hypajs build` compiles a small subset of JavaScript to a native executable: number, boolean, string, `null` and
-`undefined` values, variables, operators, control flow, functions, `this`, methods, `new`, objects, arrays, exceptions and
-`console.log`. `hypajs check` parses a JavaScript file and reports errors, and `hypajs dump-hir` prints the high-level intermediate representation (HIR). See
-[docs/design.md](docs/design.md).
+Status: `hypajs build` compiles a small subset of JavaScript to a native executable: number, boolean, string, `null`
+and `undefined` values, variables, operators, control flow, functions, `this`, methods, `new`, objects, arrays,
+exceptions and `console.log`. `hypajs check` parses a JavaScript file and reports errors, and `hypajs dump-hir` prints
+the high-level intermediate representation (HIR). See [docs/design.md](docs/design.md).
 
 ## Build and test
 
@@ -71,8 +71,8 @@ that is not iterable. An exception that no `catch` receives prints `Uncaught` an
 Exceptions use an error flag instead of unwind tables: a runtime call or a compiled function that throws returns a
 marker value, the thrown value waits in the runtime, and the caller checks the result after each call. Errors still
 differ from Node in a few places. They have no `stack`, so `console.log` prints them as Node prints an error without
-a stack, `[TypeError: x is not a function]`. An error converts to a string as `[object Object]`. Joining an array to a string longer than the maximum length still ends the program
-with an uncaught RangeError, even inside `try`.
+a stack, `[TypeError: x is not a function]`. An error converts to a string as `[object Object]`. Joining an array to a
+string longer than the maximum length still ends the program with an uncaught RangeError, even inside `try`.
 
 `build` supports everything in the HIR (see below). A string is stored with one byte per code unit when all its units
 fit Latin-1, and with two bytes per UTF-16 code unit otherwise. String memory is never freed yet. `console.log`
@@ -98,8 +98,10 @@ object made by `new F()` as `F { ... }`.
 
 `this` still differs from Node in a few places. In sloppy code a plain call passes an empty object instead of the
 global object, because hypajs has no global object yet, and a string, number or boolean stays a primitive where Node
-makes a wrapper object, so `typeof this` is `'number'` in `f.call(1)`. `new.target`, `super`, getters, setters and
-classes are not supported.
+makes a wrapper object, so `typeof this` is `'number'` in `f.call(1)`. `console.log` names an object that inherits
+from an error prototype after the error, such as `TypeError { a: 1 }` where Node prints `[TypeError] { a: 1 }`, and an
+object whose prototype chain ends in `null` without a named constructor as `Object <...>` where Node names the
+constructor that made it. `new.target`, `super`, getters, setters and classes are not supported.
 
 An object has a prototype and its own properties in a dictionary that keeps their order: keys that are array indices
 (`0` to `4294967294`) come first and ascending, all other keys in the order they were added. A property read that
@@ -229,13 +231,13 @@ evaluated and ignored. A function can use the variables of every enclosing funct
 top level. Function declarations inside a block, `arguments`, `new.target`, `super`, default and rest parameters,
 generators and async functions are errors, and so are getters, setters, spread and a second `__proto__: value` in
 object literals, spread in array literals and calls, destructuring, `for await`, calls of `console` methods other than
-`log`, `delete` of a variable, any other use of `Object`, destructuring in `catch`, a `var` with the name of its `catch` parameter and assigning to an undeclared variable. Reading an undeclared
-variable throws a ReferenceError when it runs, and `typeof` of one is `"undefined"`; reading a global of Node that
-hypajs does not have yet, such as `Math`, `parseInt` or `require`, is an error at build time. An anonymous function,
-arrow or method under a computed key takes the key as its name. A string's `length` and indices count UTF-16 code units,
-and a function's `length` and `name` are its parameter count and name; every other property of a string, number or
-boolean comes from `Object.prototype`. Assigning to a `const`, declaring a `let` or `const` name twice in one scope or
-also with `var`, and declaring `undefined`, `NaN` or `Infinity` with `var` or at the top level are errors. An
+`log`, `delete` of a variable, any other use of `Object`, destructuring in `catch`, a `var` with the name of its
+`catch` parameter and assigning to an undeclared variable. Reading an undeclared variable throws a ReferenceError when
+it runs, and `typeof` of one is `"undefined"`; reading a global of Node that hypajs does not have yet, such as `Math`,
+`parseInt` or `require`, is an error at build time. An anonymous function, arrow or method under a computed key takes
+the key as its name. A string's `length` and indices count UTF-16 code units, and a function's `length` and `name`
+are its parameter count and name; every other property of a string, number or boolean comes from `Object.prototype`.
+Assigning to a `const`, declaring a `let` or `const` name twice in one scope or also with `var`, and declaring `undefined`, `NaN` or `Infinity` with `var` or at the top level are errors. An
 assignment to a `const` is an error even where it never runs, such as in an `if` branch that is not taken, while Node
 throws a TypeError only when it runs. Every other construct is an error that names it.
 
