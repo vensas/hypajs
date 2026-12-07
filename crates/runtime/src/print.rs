@@ -72,7 +72,16 @@ fn inspect_units(value: Value) -> Vec<u16> {
         Kind::Int32(value) => value.to_string(),
         Kind::Double(value) => format_number(value),
         Kind::String(string) => return inspect_string(string),
-        Kind::HeapPointer(_) => "[object]".to_owned(),
+        Kind::HeapPointer(_) => match value.as_function() {
+            Some(function) if function.name().is_empty() => "[Function (anonymous)]".to_owned(),
+            Some(function) => {
+                let mut units: Vec<u16> = "[Function: ".encode_utf16().collect();
+                units.extend(function.name().code_units());
+                units.push(u16::from(b']'));
+                return units;
+            }
+            None => "[object]".to_owned(),
+        },
     };
     text.encode_utf16().collect()
 }
@@ -142,8 +151,11 @@ fn inspect_string(string: JsString) -> Vec<u16> {
     quoted
 }
 
-/// `JSON.stringify` of a primitive value, where `undefined` gives `undefined`.
+/// `JSON.stringify` of a primitive value or a function, where `undefined` and a function give `undefined`.
 fn json(value: Value) -> Vec<u16> {
+    if value.as_function().is_some() {
+        return "undefined".encode_utf16().collect();
+    }
     let string = match value.kind() {
         Kind::String(string) => string,
         Kind::Int32(_) | Kind::Double(_) => {
@@ -181,6 +193,9 @@ fn format_specifier(specifier: u16, value: Value) -> Option<Vec<u16>> {
     Some(match u8::try_from(specifier).ok()? {
         b's' => match value.kind() {
             Kind::String(_) | Kind::Undefined | Kind::Null | Kind::Boolean(_) => {
+                to_string(value).code_units().collect()
+            }
+            Kind::HeapPointer(_) if value.as_function().is_some() => {
                 to_string(value).code_units().collect()
             }
             _ => inspect_units(value),
@@ -463,6 +478,38 @@ mod tests {
                 utf16(&[0x61, 0x01, 0x22, 0x5C, 0xD800, 0x2028])
             ]),
             "\"a\\u0001\\\"\\\\\\ud800\u{2028}\"\n"
+        );
+    }
+
+    unsafe extern "C" fn no_code(_: Value, _: *const Value, _: usize) -> Value {
+        Value::UNDEFINED
+    }
+
+    fn function(name: &str, source: &str) -> Value {
+        crate::function::Function::new(no_code, JsString::new(name), 0, JsString::new(source))
+            .as_value()
+    }
+
+    #[test]
+    fn functions_print_like_node() {
+        let named = function("f\u{e9}", "function f\u{e9}() {}");
+        let anonymous = function("", "() => 1");
+
+        assert_eq!(inspect(named), "[Function: f\u{e9}]");
+        assert_eq!(inspect(anonymous), "[Function (anonymous)]");
+        assert_eq!(
+            console_log_line(&[named, anonymous]),
+            "[Function: f\u{e9}] [Function (anonymous)]\n"
+        );
+        assert_eq!(
+            console_log_line(&[
+                string("%s|%o|%j|%d"),
+                anonymous,
+                anonymous,
+                anonymous,
+                anonymous
+            ]),
+            "() => 1|[Function (anonymous)]|undefined|NaN\n"
         );
     }
 }

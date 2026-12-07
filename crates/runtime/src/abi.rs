@@ -4,6 +4,7 @@ use std::io::{self, Write};
 
 use crate::convert::{self, TypeOf};
 use crate::error::JsError;
+use crate::function::{Code, Function};
 use crate::value::{Kind, Value};
 use crate::{ops, print};
 
@@ -138,4 +139,44 @@ pub unsafe extern "C" fn hypajs_throw_tdz(name: *const u8, length: usize) -> ! {
     let name = unsafe { std::slice::from_raw_parts(name, length) };
     let name = String::from_utf8_lossy(name);
     JsError::ReferenceError(format!("Cannot access '{name}' before initialization")).throw()
+}
+
+/// Allocates a function object. `name` and `source` are strings; the name is empty for an anonymous function.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_new_function(
+    code: Code,
+    name: Value,
+    length: usize,
+    source: Value,
+) -> Value {
+    let name = name.as_string().expect("a function name is a string");
+    let source = source.as_string().expect("a function source is a string");
+    Function::new(code, name, length, source).as_value()
+}
+
+/// Calls `callee` with `count` arguments. Throws an uncaught TypeError when `callee` is not a function; `text` names
+/// the callee in its message.
+///
+/// # Safety
+///
+/// `arguments` points to `count` initialised values, or `count` is 0. `text` points to `length` bytes of UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hypajs_call(
+    callee: Value,
+    arguments: *const Value,
+    count: usize,
+    text: *const u8,
+    length: usize,
+) -> Value {
+    match callee.as_function() {
+        Some(function) => unsafe { function.call(arguments, count) },
+        None => {
+            let text = unsafe { std::slice::from_raw_parts(text, length) };
+            JsError::TypeError(format!(
+                "{} is not a function",
+                String::from_utf8_lossy(text)
+            ))
+            .throw()
+        }
+    }
 }
