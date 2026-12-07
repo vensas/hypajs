@@ -1,0 +1,2 @@
+[alias]
+test262 = "run --quiet -p hypajs-test262 --"

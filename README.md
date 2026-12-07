@@ -45,6 +45,53 @@ Run the compiler from the workspace:
 cargo run -p hypajs -- --version
 ```
 
+## Run test262
+
+```sh
+cargo test262
+```
+
+`cargo test262` runs the [test262](https://github.com/tc39/test262) conformance suite with hypajs. It needs `git`
+and the same `clang` as the tests, but not Node. On the first run it fetches the test262 commit in
+`tests/test262/revision` into `target/test262`. `--test262 <DIR>` uses another checkout instead, which must
+already be at that commit: the run fails otherwise and never fetches into it. It runs every test below the
+directories in `tests/test262/selection`, builds each with the harness files it includes and runs the binary, then
+prints a line such as:
+
+```
+test262 169bb1606b2f: 2491 passed, 3644 failed, 17697 skipped
+```
+
+A test is skipped when its `flags` include `async`, `module`, `CanBlockIsFalse` or `CanBlockIsTrue`, or when its
+`features` name one that is not in `tests/test262/features`. A test without the `onlyStrict`, `noStrict` or `raw`
+flag runs twice, in sloppy and strict mode, and passes only if both pass. A negative test of phase `parse` or
+`resolution` passes when `hypajs build` rejects it with an error other than "not supported"; one of phase `runtime`
+passes when the program ends with `Uncaught` and the expected error.
+
+`tests/test262/passing` lists the tests that pass. The run fails, with exit code 1, when a listed test fails
+(`REGRESSED`) or doesn't run any more (`MISSING`). Tests that pass but are not on the list are printed as `NEW` and
+don't fail the run. After a change that makes tests pass, or one that is meant to drop tests, rewrite the list and
+commit it:
+
+```sh
+cargo test262 --update
+```
+
+Paths limit a run to some tests, such as `cargo test262 test/language/expressions/addition`; `-v` prints the reason
+for every failed and skipped test, and `-j <N>` sets how many tests run at once. `--update` always runs the whole
+selection.
+
+On macOS, the first start of each new binary can wait for a security assessment, which makes a full run much
+slower. Adding the terminal under System Settings, Privacy & Security, Developer Tools turns the assessment off for
+programs it starts.
+
+test262's `harness/assert.js` needs `switch`, `String` and `JSON`, which hypajs can't compile yet, so
+`tests/test262/harness/assert.js` replaces it with the same checks. A harness file in that directory always wins
+over test262's.
+
+CI runs `cargo test262` on Linux. To move to a newer test262, change `tests/test262/revision`, run
+`cargo test262 --update` and review the change of the pass list.
+
 ## Build a program
 
 ```sh
@@ -251,6 +298,7 @@ throws a TypeError only when it runs. Every other construct is an error that nam
 | `crates/mir` | Typed SSA intermediate representation |
 | `crates/codegen` | Native code generation |
 | `crates/runtime` | Runtime library linked into compiled binaries |
+| `crates/test262` | test262 runner behind `cargo test262` |
 
 ## License
 

@@ -132,6 +132,13 @@ name = "hypajs-runtime"
 version = "0.1.0"
 
 [[package]]
+name = "hypajs-test262"
+version = "0.1.0"
+dependencies = [
+ "hypajs",
+]
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

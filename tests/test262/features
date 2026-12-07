@@ -1,0 +1,12 @@
+# test262 features in the scope of hypajs. A test that needs any other feature is skipped.
+arrow-function
+coalesce-expression
+computed-property-names
+const
+exponentiation
+hashbang
+let
+numeric-separator-literal
+optional-catch-binding
+template
+u180e
