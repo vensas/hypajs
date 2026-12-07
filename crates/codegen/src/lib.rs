@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::fmt::{self, Write};
 
 use hypajs_hir::{
-    BinaryOp, Expr, Function, FunctionId, LogicalOp, Program, SlotId, SlotKind, Stmt, TargetId,
-    Tdz, UnaryOp,
+    BinaryOp, Expr, Function, FunctionId, LogicalOp, Program, Property, SlotId, SlotKind, Stmt,
+    TargetId, Tdz, UnaryOp,
 };
 use hypajs_runtime::{Encoding, HEADER_SIZE, Value};
 
@@ -38,6 +38,13 @@ declare i64 @hypajs_to_number_value(i64)
 declare i64 @hypajs_to_string(i64)
 declare i64 @hypajs_typeof_value(i64)
 declare i64 @hypajs_get_property(i64, i64)
+declare void @hypajs_set_property(i64, i64, i64)
+declare zeroext i1 @hypajs_delete_property(i64, i64)
+declare zeroext i1 @hypajs_has_property(i64, i64)
+declare i64 @hypajs_new_object()
+declare void @hypajs_define_property(i64, i64, i64)
+declare void @hypajs_init_prototype(i64, i64)
+declare i64 @hypajs_object_prototype()
 declare zeroext i1 @hypajs_to_boolean(i64)
 declare zeroext i1 @hypajs_loose_equals(i64, i64)
 declare zeroext i1 @hypajs_strict_equals(i64, i64)
@@ -463,6 +470,27 @@ impl<'a> Emitter<'a> {
                 let key = self.expression(key)?;
                 self.call_value("hypajs_get_property", &[&object, &key])
             }
+            Expr::Set { object, key, value } => {
+                let object = self.expression(object)?;
+                let key = self.expression(key)?;
+                let value = self.expression(value)?;
+                self.call_void("hypajs_set_property", &[&object, &key, &value]);
+                value
+            }
+            Expr::Delete { object, key } => {
+                let object = self.expression(object)?;
+                let key = self.expression(key)?;
+                let deleted = self.call_bool("hypajs_delete_property", &[&object, &key]);
+                self.boolean(&deleted, true)
+            }
+            Expr::Has { key, object } => {
+                let key = self.expression(key)?;
+                let object = self.expression(object)?;
+                let found = self.call_bool("hypajs_has_property", &[&key, &object]);
+                self.boolean(&found, true)
+            }
+            Expr::Object(properties) => self.object(properties)?,
+            Expr::ObjectPrototype => self.call_value("hypajs_object_prototype", &[]),
             Expr::Conditional {
                 test,
                 consequent,
@@ -487,6 +515,25 @@ impl<'a> Emitter<'a> {
                 text,
             } => self.call(callee, arguments, text)?,
         })
+    }
+
+    /// A new object gets its properties in source order; each key is evaluated before its value.
+    fn object(&mut self, properties: &[Property]) -> Result<String, CodegenError> {
+        let object = self.call_value("hypajs_new_object", &[]);
+        for property in properties {
+            match property {
+                Property::Init { key, value } => {
+                    let key = self.expression(key)?;
+                    let value = self.expression(value)?;
+                    self.call_void("hypajs_define_property", &[&object, &key, &value]);
+                }
+                Property::Proto(value) => {
+                    let value = self.expression(value)?;
+                    self.call_void("hypajs_init_prototype", &[&object, &value]);
+                }
+            }
+        }
+        Ok(object)
     }
 
     /// A new function object holds the cell of each slot it captures, which this frame owns or captured itself.
@@ -792,6 +839,11 @@ impl<'a> Emitter<'a> {
             "{register} = call i64 @{function}({arguments})"
         ));
         register
+    }
+
+    fn call_void(&mut self, function: &str, arguments: &[&str]) {
+        let arguments = typed_arguments(arguments);
+        self.line(format_args!("call void @{function}({arguments})"));
     }
 
     fn call_bool(&mut self, function: &str, arguments: &[&str]) -> String {
@@ -1433,5 +1485,46 @@ mod tests {
             ),
             "{ir}"
         );
+    }
+
+    #[test]
+    fn an_object_literal_defines_its_properties_in_order() {
+        let ir = ir("var p; ({ a: 1, __proto__: p });");
+        let one = Value::from_i32(1).to_bits() as i64;
+
+        assert!(ir.contains("%r0 = call i64 @hypajs_new_object()"), "{ir}");
+        assert!(
+            ir.contains(&format!(
+                "call void @hypajs_define_property(i64 %r0, i64 %r2, i64 {one})"
+            )),
+            "{ir}"
+        );
+        let define = ir.find("@hypajs_define_property(i64").expect("defines a");
+        let prototype = ir
+            .find("call void @hypajs_init_prototype(i64 %r0, i64 %r3)")
+            .expect("sets the prototype");
+        assert!(define < prototype, "{ir}");
+    }
+
+    #[test]
+    fn property_writes_deletes_and_in_call_the_runtime() {
+        let ir = ir("var o, k; o[k] = 2; delete o[k]; k in o; Object.prototype;");
+        let two = Value::from_i32(2).to_bits() as i64;
+
+        assert!(
+            ir.contains(&format!(
+                "call void @hypajs_set_property(i64 %r0, i64 %r1, i64 {two})"
+            )),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("call zeroext i1 @hypajs_delete_property(i64 %r2, i64 %r3)"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("call zeroext i1 @hypajs_has_property(i64 %r6, i64 %r7)"),
+            "{ir}"
+        );
+        assert!(ir.contains("call i64 @hypajs_object_prototype()"), "{ir}");
     }
 }
