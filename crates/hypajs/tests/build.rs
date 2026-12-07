@@ -65,6 +65,7 @@ fn a_tdz_access_is_an_uncaught_reference_error() {
         ("tdz-store.js", "late"),
         ("tdz-in-loop.js", "inLoop"),
         ("tdz-in-function.js", "limit"),
+        ("tdz-store-in-function.js", "late"),
     ] {
         let output = build_and_run("tdz", &Path::new(PROGRAMS).join(program));
 

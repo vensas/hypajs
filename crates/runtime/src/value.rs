@@ -94,6 +94,8 @@ impl Value {
             .unwrap_or_else(|| panic!("object address {:p} beyond 48 bits", object.as_ptr()))
     }
 
+    /// Bits with the heap or string tag must come from a value of that kind: the operations on values read the
+    /// object or string the payload points to.
     pub const fn from_bits(bits: u64) -> Value {
         Value(bits)
     }

@@ -41,6 +41,8 @@ console.log(apply.length, double["name"], factorial["name"], (() => 1)["name"]);
 console.log(`${double}`);
 console.log("%s|%j", double, apply);
 console.log(double === double, double === square, double == double);
+console.log(double == `${double}`, double < "z", double > 1, "x" == double);
+console.log(double.name, square.name, apply.name.length);
 
 function make() {
   return () => 1;

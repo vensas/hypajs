@@ -645,11 +645,12 @@ impl Lowerer<'_> {
             }
             Expression::TemplateLiteral(template) => self.template(template),
             Expression::StaticMemberExpression(member)
-                if !member.optional && member.property.name == "length" =>
+                if !member.optional
+                    && matches!(member.property.name.as_str(), "length" | "name") =>
             {
                 Expr::Get {
                     object: Box::new(self.expression(&member.object)),
-                    key: Box::new(Expr::String("length".encode_utf16().collect())),
+                    key: Box::new(Expr::String(member.property.name.encode_utf16().collect())),
                 }
             }
             Expression::ComputedMemberExpression(member) if !member.optional => Expr::Get {

@@ -502,14 +502,18 @@ mod tests {
             "[Function: f\u{e9}] [Function (anonymous)]\n"
         );
         assert_eq!(
-            console_log_line(&[
-                string("%s|%o|%j|%d"),
-                anonymous,
-                anonymous,
-                anonymous,
-                anonymous
-            ]),
-            "() => 1|[Function (anonymous)]|undefined|NaN\n"
+            console_log_line(&[string("%s|%j|%d"), anonymous, anonymous, anonymous]),
+            "() => 1|undefined|NaN\n"
+        );
+    }
+
+    #[test]
+    fn object_specifiers_print_a_function_without_its_properties() {
+        let anonymous = function("", "() => 1");
+
+        assert_eq!(
+            console_log_line(&[string("%o %O"), anonymous, anonymous]),
+            "[Function (anonymous)] [Function (anonymous)]\n"
         );
     }
 }

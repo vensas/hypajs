@@ -107,14 +107,20 @@ pub fn strict_equals(left: Value, right: Value) -> bool {
     }
 }
 
-/// Heap kinds other than strings do not exist yet: two heap pointers are equal when they are the same pointer, and
-/// a heap pointer never equals a value of another kind. Two strings compare their text; any other mix of strings,
-/// numbers and booleans compares the operands' ToNumber.
+/// Two heap pointers are equal when they are the same pointer. A function compared with a string, number or boolean
+/// compares as its source text; any other heap pointer never equals a value of another kind. Two strings compare
+/// their text; any other mix of strings, numbers and booleans compares the operands' ToNumber.
 pub fn loose_equals(left: Value, right: Value) -> bool {
     match (left.kind(), right.kind()) {
         (Kind::Undefined | Kind::Null, Kind::Undefined | Kind::Null) => true,
         (Kind::Undefined | Kind::Null, _) | (_, Kind::Undefined | Kind::Null) => false,
         (Kind::HeapPointer(left), Kind::HeapPointer(right)) => left == right,
+        (Kind::HeapPointer(_), _) if left.as_function().is_some() => {
+            loose_equals(to_primitive(left), right)
+        }
+        (_, Kind::HeapPointer(_)) if right.as_function().is_some() => {
+            loose_equals(left, to_primitive(right))
+        }
         (Kind::HeapPointer(_), _) | (_, Kind::HeapPointer(_)) => false,
         (Kind::String(left), Kind::String(right)) => left.text_eq(right),
         _ => to_number(left) == to_number(right),
@@ -123,6 +129,7 @@ pub fn loose_equals(left: Value, right: Value) -> bool {
 
 /// ECMAScript IsLessThan: code units for two strings, otherwise numbers. `None` stands for undefined (NaN).
 fn compare(left: Value, right: Value) -> Option<Ordering> {
+    let (left, right) = (to_primitive(left), to_primitive(right));
     match (left.kind(), right.kind()) {
         (Kind::String(left), Kind::String(right)) => Some(left.compare(right)),
         _ => to_number(left).partial_cmp(&to_number(right)),
@@ -680,6 +687,18 @@ mod tests {
         assert!(strict_equals(first, first));
         assert!(!strict_equals(first, second));
         assert!(!loose_equals(first, second));
+    }
+
+    #[test]
+    fn a_function_compares_with_a_primitive_as_its_source_text() {
+        let value = function("f", 0, "function f() {}");
+
+        assert!(loose_equals(value, string("function f() {}")));
+        assert!(loose_equals(string("function f() {}"), value));
+        assert!(!loose_equals(value, string("f")));
+        assert!(!strict_equals(value, string("function f() {}")));
+        assert!(less_than(value, string("z")));
+        assert!(!less_than(value, int(1)));
     }
 
     #[test]
