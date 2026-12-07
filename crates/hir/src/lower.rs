@@ -603,6 +603,25 @@ impl Lowerer<'_> {
             self.unsupported(param.pattern.span().start, "destructuring");
             return self.block(&handler.body.body);
         };
+        let name = id.name.as_str();
+        for statement in &handler.body.body {
+            if let Statement::VariableDeclaration(declaration) = statement
+                && declaration.kind != VariableDeclarationKind::Var
+            {
+                for (declared, offset) in bound_names(declaration) {
+                    if declared == name {
+                        self.already_declared(name, offset);
+                    }
+                }
+            }
+            let mut vars = Vec::new();
+            var_names(statement, &mut vars);
+            for (declared, offset) in vars {
+                if declared == name {
+                    self.unsupported(offset, "a `var` with the name of its catch parameter");
+                }
+            }
+        }
         let slot = self.new_slot(SlotKind::Let, Some(id.name.to_string()));
         self.initialized[slot.index()] = true;
         self.scopes.push(Scope::from([(id.name.to_string(), slot)]));
@@ -2506,6 +2525,26 @@ mod tests {
         assert_eq!(
             only_error("{ let a; try { var a; } catch {} }").2,
             "`a` has already been declared"
+        );
+    }
+
+    #[test]
+    fn a_declaration_with_the_name_of_its_catch_parameter_is_an_error() {
+        assert_eq!(
+            only_error("try {} catch (e) { let e = 2; }"),
+            (1, 24, "`e` has already been declared".to_owned())
+        );
+        assert_eq!(
+            only_error("try {} catch (e) { if (e) { var e = 2; } }"),
+            (
+                1,
+                33,
+                "a `var` with the name of its catch parameter is not supported yet".to_owned()
+            )
+        );
+        assert_eq!(
+            body("try {} catch (e) { { let e = 1; } var f; }"),
+            ["try", "catch", "init $1:e caught", "block", "init $2:e 1"]
         );
     }
 
