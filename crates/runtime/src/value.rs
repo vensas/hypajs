@@ -315,10 +315,10 @@ mod tests {
 
     #[test]
     fn an_object_round_trips_through_its_header() {
-        static OBJECT: ObjectHeader = ObjectHeader::new(crate::object::ObjectKind::Object);
-        let value = Value::from_object(&OBJECT);
+        let object = crate::object::Object::new().header();
+        let value = Value::from_object(object);
 
-        assert!(std::ptr::eq(value.as_object().unwrap(), &OBJECT));
+        assert!(std::ptr::eq(value.as_object().unwrap(), object));
         assert!(value.as_function().is_none());
         assert!(Value::NULL.as_object().is_none());
     }

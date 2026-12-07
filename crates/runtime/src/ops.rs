@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 
 use crate::convert::{to_number, to_string};
 use crate::error::JsError;
+use crate::object::{PropertyKey, array_index, object_prototype};
 use crate::string::JsString;
 use crate::value::{Kind, Value};
 
@@ -16,11 +17,12 @@ fn double_result(left: Value, right: Value, operation: fn(f64, f64) -> f64) -> V
     Value::from_f64(operation(to_number(left), to_number(right)))
 }
 
-/// ECMAScript ToPrimitive for the objects that exist: a function converts to its source text.
+/// ECMAScript ToPrimitive: a function converts to its source text and any other object to `[object Object]`. An
+/// object's own `valueOf` and `toString` are not called yet.
 fn to_primitive(value: Value) -> Value {
-    match value.as_function() {
-        Some(function) => Value::from_string(function.source()),
-        None => value,
+    match value.kind() {
+        Kind::HeapPointer(_) => Value::from_string(to_string(value)),
+        _ => value,
     }
 }
 
@@ -107,21 +109,16 @@ pub fn strict_equals(left: Value, right: Value) -> bool {
     }
 }
 
-/// Two heap pointers are equal when they are the same pointer. A function compared with a string, number or boolean
-/// compares as its source text; any other heap pointer never equals a value of another kind. Two strings compare
-/// their text; any other mix of strings, numbers and booleans compares the operands' ToNumber.
+/// Two heap pointers are equal when they are the same pointer. An object compared with a string, number or boolean
+/// compares as its primitive value. Two strings compare their text; any other mix of strings, numbers and booleans
+/// compares the operands' ToNumber.
 pub fn loose_equals(left: Value, right: Value) -> bool {
     match (left.kind(), right.kind()) {
         (Kind::Undefined | Kind::Null, Kind::Undefined | Kind::Null) => true,
         (Kind::Undefined | Kind::Null, _) | (_, Kind::Undefined | Kind::Null) => false,
         (Kind::HeapPointer(left), Kind::HeapPointer(right)) => left == right,
-        (Kind::HeapPointer(_), _) if left.as_function().is_some() => {
-            loose_equals(to_primitive(left), right)
-        }
-        (_, Kind::HeapPointer(_)) if right.as_function().is_some() => {
-            loose_equals(left, to_primitive(right))
-        }
-        (Kind::HeapPointer(_), _) | (_, Kind::HeapPointer(_)) => false,
+        (Kind::HeapPointer(_), _) => loose_equals(to_primitive(left), right),
+        (_, Kind::HeapPointer(_)) => loose_equals(left, to_primitive(right)),
         (Kind::String(left), Kind::String(right)) => left.text_eq(right),
         _ => to_number(left) == to_number(right),
     }
@@ -155,8 +152,9 @@ pub fn greater_equal(left: Value, right: Value) -> bool {
     )
 }
 
-/// Reads `object[key]`. Strings have `length` and their code units at integer indices, functions have `length` and
-/// `name`; every other property reads as `undefined`, because the prototypes do not exist yet.
+/// Reads `object[key]` along the prototype chain. A string has `length` and its code units at integer indices; any
+/// other property of a primitive comes from `Object.prototype`, because the prototypes of primitives have no
+/// properties yet.
 pub fn get_property(object: Value, key: Value) -> Result<Value, JsError> {
     match object.kind() {
         Kind::Undefined | Kind::Null => Err(JsError::TypeError(format!(
@@ -164,23 +162,70 @@ pub fn get_property(object: Value, key: Value) -> Result<Value, JsError> {
             to_string(object).to_string_lossy(),
             to_string(key).to_string_lossy()
         ))),
-        Kind::String(string) => Ok(string_property(string, key)),
-        Kind::HeapPointer(_) => {
-            Ok(object
-                .as_function()
-                .map_or(Value::UNDEFINED, |function| match key.as_string() {
-                    Some(key) if key.eq_ascii("length") => {
-                        Value::from_i32(i32::try_from(function.length()).unwrap_or(i32::MAX))
-                    }
-                    Some(key) if key.eq_ascii("name") => Value::from_string(function.name()),
-                    _ => Value::UNDEFINED,
-                }))
-        }
-        _ => Ok(Value::UNDEFINED),
+        Kind::String(string) => Ok(string_property(string, key)
+            .unwrap_or_else(|| inherited_property(PropertyKey::from_value(key)))),
+        Kind::HeapPointer(_) => Ok(object.as_object().map_or(Value::UNDEFINED, |header| {
+            header.get(PropertyKey::from_value(key), object)
+        })),
+        _ => Ok(inherited_property(PropertyKey::from_value(key))),
     }
 }
 
-fn string_property(string: JsString, key: Value) -> Value {
+/// A property of a number or boolean, or one a string does not have itself, from the properties `Object.prototype`
+/// holds.
+fn inherited_property(key: PropertyKey) -> Value {
+    if key.string().eq_ascii("__proto__") {
+        return Value::UNDEFINED;
+    }
+    let prototype = object_prototype();
+    prototype.get(key, prototype.as_value())
+}
+
+/// `object[key] = value`. Writing a property of `undefined` or `null` throws a TypeError; writing one of a string,
+/// number or boolean has no effect, as in sloppy mode.
+pub fn set_property(object: Value, key: Value, value: Value) -> Result<(), JsError> {
+    match object.kind() {
+        Kind::Undefined | Kind::Null => Err(JsError::TypeError(format!(
+            "Cannot set properties of {} (setting '{}')",
+            to_string(object).to_string_lossy(),
+            to_string(key).to_string_lossy()
+        ))),
+        Kind::HeapPointer(_) => match object.as_object() {
+            Some(header) => header.set(PropertyKey::from_value(key), value),
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// `delete object[key]`: whether the property is gone. A string's `length` and indices cannot be deleted.
+pub fn delete_property(object: Value, key: Value) -> Result<bool, JsError> {
+    match object.kind() {
+        Kind::Undefined | Kind::Null => Err(JsError::TypeError(
+            "Cannot convert undefined or null to object".to_owned(),
+        )),
+        Kind::String(string) => Ok(string_property(string, key).is_none()),
+        Kind::HeapPointer(_) => Ok(object
+            .as_object()
+            .is_none_or(|header| header.delete(PropertyKey::from_value(key)))),
+        _ => Ok(true),
+    }
+}
+
+/// `key in object`. Only an object has properties to search; any other right operand throws a TypeError.
+pub fn has_property(key: Value, object: Value) -> Result<bool, JsError> {
+    match object.as_object() {
+        Some(header) => Ok(header.has(PropertyKey::from_value(key))),
+        None => Err(JsError::TypeError(format!(
+            "Cannot use 'in' operator to search for '{}' in {}",
+            to_string(key).to_string_lossy(),
+            to_string(object).to_string_lossy()
+        ))),
+    }
+}
+
+/// The `length` or the code unit at an index of a string; `None` for any other key.
+fn string_property(string: JsString, key: Value) -> Option<Value> {
     let index = match key.kind() {
         Kind::Int32(index) => usize::try_from(index).ok(),
         Kind::Double(number) if number.fract() == 0.0 && number >= 0.0 => {
@@ -188,38 +233,21 @@ fn string_property(string: JsString, key: Value) -> Value {
         }
         Kind::String(key) if key.eq_ascii("length") => {
             let length = i32::try_from(string.len()).expect("string lengths fit i32");
-            return Value::from_i32(length);
+            return Some(Value::from_i32(length));
         }
-        Kind::String(key) => array_index(key),
+        Kind::String(key) => array_index(key).map(|index| index as usize),
         _ => None,
     };
     index
         .and_then(|index| string.code_unit(index))
-        .map_or(Value::UNDEFINED, |unit| {
-            Value::from_string(JsString::from_utf16(&[unit]))
-        })
-}
-
-/// The index a canonical numeric key names: decimal digits without a leading zero, as `String(index)` prints.
-fn array_index(key: JsString) -> Option<usize> {
-    let mut digits = key.code_units();
-    let first = digits.next()?;
-    if first == u16::from(b'0') {
-        return (key.len() == 1).then_some(0);
-    }
-    let mut index: usize = 0;
-    for unit in std::iter::once(first).chain(digits) {
-        let digit = char::from_u32(u32::from(unit))?.to_digit(10)?;
-        index = index.checked_mul(10)?.checked_add(digit as usize)?;
-    }
-    Some(index)
+        .map(|unit| Value::from_string(JsString::from_utf16(&[unit])))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::function::Function;
-    use crate::object::{ObjectHeader, ObjectKind};
+    use crate::object::{Object, object_prototype};
 
     const NAN: f64 = f64::NAN;
     const INFINITY: f64 = f64::INFINITY;
@@ -233,7 +261,7 @@ mod tests {
     }
 
     fn heap_value() -> Value {
-        Value::from_object(Box::leak(Box::new(ObjectHeader::new(ObjectKind::Object))))
+        Object::new().as_value()
     }
 
     unsafe extern "C" fn no_code(_: Value, _: *const Value, _: usize) -> Value {
@@ -529,8 +557,19 @@ mod tests {
             assert!(!equals(int(0), first));
             assert!(!equals(first, Value::TRUE));
         }
-        assert!(!less_equal(first, first));
-        assert_nan(add(first, int(1)));
+    }
+
+    #[test]
+    fn an_object_converts_to_object_object_as_an_operand() {
+        let (first, second) = (heap_value(), heap_value());
+
+        assert_string(add(first, int(1)), "[object Object]1");
+        assert!(less_equal(first, second));
+        assert!(!less_than(first, second));
+        assert!(loose_equals(first, string("[object Object]")));
+        assert!(loose_equals(string("[object Object]"), first));
+        assert!(!strict_equals(first, string("[object Object]")));
+        assert_nan(sub(first, int(1)));
     }
 
     #[test]
@@ -714,5 +753,107 @@ mod tests {
             get_property(heap_value(), string("length")),
             Ok(Value::UNDEFINED)
         );
+    }
+
+    #[test]
+    fn properties_are_read_written_and_deleted_by_name_and_by_computed_key() {
+        let object = heap_value();
+
+        set_property(object, string("a"), int(1)).unwrap();
+        set_property(object, int(2), int(3)).unwrap();
+        set_property(object, double(1.5), int(4)).unwrap();
+        assert_eq!(get_property(object, string("a")), Ok(int(1)));
+        assert_eq!(get_property(object, string("2")), Ok(int(3)));
+        assert_eq!(get_property(object, double(2.0)), Ok(int(3)));
+        assert_eq!(get_property(object, string("1.5")), Ok(int(4)));
+        assert_eq!(get_property(object, string("b")), Ok(Value::UNDEFINED));
+        assert_eq!(delete_property(object, string("a")), Ok(true));
+        assert_eq!(get_property(object, string("a")), Ok(Value::UNDEFINED));
+        assert_eq!(has_property(int(2), object), Ok(true));
+        assert_eq!(has_property(string("a"), object), Ok(false));
+    }
+
+    #[test]
+    fn writing_or_deleting_a_property_of_undefined_or_null_is_a_type_error() {
+        assert_eq!(
+            set_property(Value::NULL, string("x"), int(1)),
+            Err(JsError::TypeError(
+                "Cannot set properties of null (setting 'x')".to_owned()
+            ))
+        );
+        assert_eq!(
+            set_property(Value::UNDEFINED, int(1), int(1)),
+            Err(JsError::TypeError(
+                "Cannot set properties of undefined (setting '1')".to_owned()
+            ))
+        );
+        assert_eq!(
+            delete_property(Value::NULL, string("x")),
+            Err(JsError::TypeError(
+                "Cannot convert undefined or null to object".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn in_needs_an_object_on_the_right() {
+        assert_eq!(
+            has_property(string("x"), int(1)),
+            Err(JsError::TypeError(
+                "Cannot use 'in' operator to search for 'x' in 1".to_owned()
+            ))
+        );
+        assert_eq!(
+            has_property(string("x"), string("abc")),
+            Err(JsError::TypeError(
+                "Cannot use 'in' operator to search for 'x' in abc".to_owned()
+            ))
+        );
+        assert_eq!(
+            has_property(string("length"), function("f", 0, "")),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn primitives_ignore_writes_and_keep_their_own_properties() {
+        let text = string("abc");
+
+        assert_eq!(set_property(text, string("x"), int(1)), Ok(()));
+        assert_eq!(get_property(text, string("x")), Ok(Value::UNDEFINED));
+        assert_eq!(set_property(int(1), string("x"), int(1)), Ok(()));
+        assert_eq!(delete_property(text, string("length")), Ok(false));
+        assert_eq!(delete_property(text, int(0)), Ok(false));
+        assert_eq!(delete_property(text, int(5)), Ok(true));
+        assert_eq!(delete_property(int(1), string("x")), Ok(true));
+    }
+
+    #[test]
+    fn primitives_inherit_the_properties_of_object_prototype() {
+        let key = string("inheritedByPrimitives");
+        object_prototype()
+            .set(PropertyKey::from_value(key), int(7))
+            .unwrap();
+
+        assert_eq!(get_property(string("abc"), key), Ok(int(7)));
+        assert_eq!(get_property(int(1), key), Ok(int(7)));
+        assert_eq!(get_property(heap_value(), key), Ok(int(7)));
+        assert_eq!(
+            get_property(int(1), string("__proto__")),
+            Ok(Value::UNDEFINED)
+        );
+        object_prototype().delete(PropertyKey::from_value(key));
+    }
+
+    #[test]
+    fn a_function_keeps_its_length_and_name_and_takes_other_properties() {
+        let value = function("f", 1, "function f(a) {}");
+
+        set_property(value, string("length"), int(5)).unwrap();
+        set_property(value, string("x"), int(2)).unwrap();
+        assert_eq!(get_property(value, string("length")), Ok(int(1)));
+        assert_eq!(get_property(value, string("x")), Ok(int(2)));
+        assert_eq!(delete_property(value, string("name")), Ok(false));
+        assert_eq!(delete_property(value, string("x")), Ok(true));
     }
 }

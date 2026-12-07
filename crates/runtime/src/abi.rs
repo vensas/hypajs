@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use crate::convert::{self, TypeOf};
 use crate::error::JsError;
 use crate::function::{self, Cell, Code, Function};
+use crate::object::{self, Object, PropertyKey};
 use crate::value::{Kind, Value};
 use crate::{ops, print};
 
@@ -44,6 +45,63 @@ pub extern "C" fn hypajs_add(left: Value, right: Value) -> Value {
 #[unsafe(no_mangle)]
 pub extern "C" fn hypajs_get_property(object: Value, key: Value) -> Value {
     ops::get_property(object, key).unwrap_or_else(|error| error.throw())
+}
+
+/// `object[key] = value`. Throws an uncaught TypeError when `object` is undefined or null, or when the write would
+/// make a prototype chain cyclic.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_set_property(object: Value, key: Value, value: Value) {
+    ops::set_property(object, key, value).unwrap_or_else(|error| error.throw())
+}
+
+/// `delete object[key]`. Throws an uncaught TypeError when `object` is undefined or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_delete_property(object: Value, key: Value) -> bool {
+    ops::delete_property(object, key).unwrap_or_else(|error| error.throw())
+}
+
+/// `key in object`. Throws an uncaught TypeError when `object` is no object.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_has_property(key: Value, object: Value) -> bool {
+    ops::has_property(key, object).unwrap_or_else(|error| error.throw())
+}
+
+/// Allocates an empty object whose prototype is `Object.prototype`.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_new_object() -> Value {
+    Object::new().as_value()
+}
+
+/// Gives the object made by an object literal the own property `key`, as `key: value` does.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_define_property(object: Value, key: Value, value: Value) {
+    object
+        .as_object()
+        .expect("compiled code defines properties only on the object of a literal")
+        .define(PropertyKey::from_value(key), value);
+}
+
+/// `__proto__: prototype` in an object literal: an object or `null` becomes the prototype of `object`, which the
+/// literal has just made; any other value is ignored.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_init_prototype(object: Value, prototype: Value) {
+    let object = object
+        .as_object()
+        .expect("compiled code sets the prototype only of the object of a literal");
+    let prototype = match prototype.kind() {
+        Kind::Null => None,
+        Kind::HeapPointer(_) => prototype.as_object(),
+        _ => return,
+    };
+    object
+        .set_prototype(prototype)
+        .expect("the new object is in no prototype chain yet");
+}
+
+/// `Object.prototype`.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_object_prototype() -> Value {
+    object::object_prototype().as_value()
 }
 
 #[unsafe(no_mangle)]

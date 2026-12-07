@@ -1,10 +1,11 @@
 use hypajs_runtime::{
     JsString, TypeOf, Value, hypajs_add, hypajs_argument, hypajs_call, hypajs_capture,
-    hypajs_console_log, hypajs_div, hypajs_get_property, hypajs_greater_equal, hypajs_greater_than,
-    hypajs_less_equal, hypajs_less_than, hypajs_loose_equals, hypajs_mul, hypajs_neg,
-    hypajs_new_cell, hypajs_new_function, hypajs_rem, hypajs_strict_equals, hypajs_sub,
-    hypajs_to_boolean, hypajs_to_number, hypajs_to_number_value, hypajs_to_string, hypajs_typeof,
-    hypajs_typeof_value,
+    hypajs_console_log, hypajs_define_property, hypajs_delete_property, hypajs_div,
+    hypajs_get_property, hypajs_greater_equal, hypajs_greater_than, hypajs_has_property,
+    hypajs_init_prototype, hypajs_less_equal, hypajs_less_than, hypajs_loose_equals, hypajs_mul,
+    hypajs_neg, hypajs_new_cell, hypajs_new_function, hypajs_new_object, hypajs_object_prototype,
+    hypajs_rem, hypajs_set_property, hypajs_strict_equals, hypajs_sub, hypajs_to_boolean,
+    hypajs_to_number, hypajs_to_number_value, hypajs_to_string, hypajs_typeof, hypajs_typeof_value,
 };
 
 type Unary<Output> = extern "C" fn(Value) -> Output;
@@ -232,4 +233,36 @@ fn an_argument_beyond_the_count_is_undefined() {
         assert_eq!(hypajs_argument(arguments.as_ptr(), 2, 2), Value::UNDEFINED);
         assert_eq!(hypajs_argument(std::ptr::null(), 0, 0), Value::UNDEFINED);
     }
+}
+
+#[test]
+fn objects_made_through_the_c_abi_read_write_and_delete_properties() {
+    let object = hypajs_new_object();
+    let parent = hypajs_new_object();
+    hypajs_define_property(parent, string("inherited"), int(1));
+    hypajs_init_prototype(object, parent);
+    hypajs_define_property(object, int(0), int(2));
+    hypajs_set_property(object, string("x"), int(3));
+
+    assert_eq!(hypajs_get_property(object, string("inherited")), int(1));
+    assert_eq!(hypajs_get_property(object, string("0")), int(2));
+    assert_eq!(hypajs_get_property(object, string("x")), int(3));
+    assert!(hypajs_has_property(string("inherited"), object));
+    assert!(hypajs_delete_property(object, string("x")));
+    assert!(!hypajs_has_property(string("x"), object));
+    assert_eq!(hypajs_typeof(object), TypeOf::Object);
+
+    hypajs_init_prototype(object, int(1));
+    assert_eq!(hypajs_get_property(object, string("__proto__")), parent);
+    hypajs_init_prototype(object, Value::NULL);
+    assert_eq!(
+        hypajs_get_property(object, string("__proto__")),
+        Value::UNDEFINED
+    );
+    let prototype = hypajs_object_prototype();
+    assert_eq!(hypajs_get_property(parent, string("__proto__")), prototype);
+    assert_eq!(
+        hypajs_get_property(prototype, string("__proto__")),
+        Value::NULL
+    );
 }
