@@ -1,4 +1,5 @@
 mod abi;
+mod array;
 mod convert;
 mod error;
 mod function;
@@ -10,6 +11,7 @@ mod string;
 mod value;
 
 pub use abi::*;
+pub use array::{Array, ArrayIterator, array_prototype};
 pub use convert::{TypeOf, to_boolean, to_number, to_string, type_of};
 pub use error::JsError;
 pub use function::{Cell, Code, Function};

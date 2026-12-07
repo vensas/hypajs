@@ -46,6 +46,8 @@ impl Value {
     /// The content of a `let` or `const` that compiled code checks at run time, before its declaration ran. No
     /// JavaScript value has these bits; they read as `undefined`.
     pub const UNINITIALIZED: Value = Value(TAG_UNDEFINED << TAG_SHIFT | 1);
+    /// An array element that does not exist, a hole. No JavaScript value has these bits; they read as `undefined`.
+    pub const HOLE: Value = Value(TAG_UNDEFINED << TAG_SHIFT | 2);
 
     pub const fn from_bool(value: bool) -> Value {
         if value { Value::TRUE } else { Value::FALSE }
@@ -311,6 +313,9 @@ mod tests {
     fn the_uninitialized_marker_is_no_other_value() {
         assert_eq!(Value::UNINITIALIZED.kind(), Kind::Undefined);
         assert_ne!(Value::UNINITIALIZED, Value::UNDEFINED);
+        assert_eq!(Value::HOLE.kind(), Kind::Undefined);
+        assert_ne!(Value::HOLE, Value::UNDEFINED);
+        assert_ne!(Value::HOLE, Value::UNINITIALIZED);
     }
 
     #[test]

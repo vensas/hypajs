@@ -59,12 +59,18 @@ declare i64 @hypajs_new_function(ptr, i64, i64, i64, ptr, i64)
 declare ptr @hypajs_new_cell(i64)
 declare ptr @hypajs_capture(i64, i64)
 declare i64 @hypajs_call(i64, ptr, i64, ptr, i64)
+declare i64 @hypajs_call_method(i64, i64, ptr, i64, ptr, i64)
 declare i64 @hypajs_argument(ptr, i64, i64)
+declare i64 @hypajs_new_array(ptr, i64)
+declare i64 @hypajs_iterate(i64, ptr, i64)
+declare zeroext i1 @hypajs_iterator_step(i64)
+declare i64 @hypajs_iterator_value(i64)
 ";
 
 /// Returns an LLVM module whose `main` function runs the program and returns 0. Each HIR function becomes an
-/// internal function `@function.<n>` that takes the function object, a pointer to the arguments and their count. A
-/// function reads the cells of its captured slots from the function object.
+/// internal function `@function.<n>` that takes the function object, the `this` value of the call, a pointer to the
+/// arguments and their count; it ignores `this` until the HIR has it. A function reads the cells of its captured slots
+/// from the function object.
 pub fn emit_ir(program: &Program) -> Result<String, CodegenError> {
     let mut owned = vec![false; program.slots.len()];
     for function in &program.functions {
@@ -217,7 +223,7 @@ impl<'a> Emitter<'a> {
     /// A function without a `return` on its last path returns `undefined`.
     fn finish_function(&mut self, id: FunctionId) -> String {
         format!(
-            "\ndefine internal i64 @function.{}(i64 %callee, ptr %arguments, i64 %count) {{\nentry:\n{entry}{body}  \
+            "\ndefine internal i64 @function.{}(i64 %callee, i64 %this, ptr %arguments, i64 %count) {{\nentry:\n{entry}{body}  \
              ret i64 {}\n}}\n",
             id.0,
             constant(Value::UNDEFINED.to_bits()),
@@ -515,7 +521,78 @@ impl<'a> Emitter<'a> {
                 arguments,
                 text,
             } => self.call(callee, arguments, text)?,
+            Expr::CallMethod {
+                object,
+                key,
+                arguments,
+                text,
+            } => self.call_method(object, key, arguments, text)?,
+            Expr::Array(elements) => self.array(elements)?,
+            Expr::Iterate { value, text } => {
+                let value = self.expression(value)?;
+                let text_global = self.bytes(text.as_bytes());
+                let register = self.register();
+                self.line(format_args!(
+                    "{register} = call i64 @hypajs_iterate(i64 {value}, ptr {text_global}, i64 {})",
+                    text.len()
+                ));
+                register
+            }
+            Expr::IteratorStep(iterator) => {
+                let iterator = self.expression(iterator)?;
+                let more = self.call_bool("hypajs_iterator_step", &[&iterator]);
+                self.boolean(&more, true)
+            }
+            Expr::IteratorValue(iterator) => {
+                let iterator = self.expression(iterator)?;
+                self.call_value("hypajs_iterator_value", &[&iterator])
+            }
         })
+    }
+
+    /// The elements are evaluated in order into an array in the frame, a hole as the runtime's hole marker.
+    fn array(&mut self, elements: &[Option<Expr>]) -> Result<String, CodegenError> {
+        let mut values = Vec::with_capacity(elements.len());
+        for element in elements {
+            values.push(match element {
+                Some(element) => self.expression(element)?,
+                None => constant(Value::HOLE.to_bits()),
+            });
+        }
+        let array = self.frame_array(&values);
+        Ok(self.call_value_with_pointer("hypajs_new_array", &array, values.len()))
+    }
+
+    /// The object, the key, the property read and the arguments are evaluated in order; the runtime checks that the
+    /// property is a function and calls it with the object as `this`.
+    fn call_method(
+        &mut self,
+        object: &Expr,
+        key: &Expr,
+        arguments: &[Expr],
+        text: &str,
+    ) -> Result<String, CodegenError> {
+        let object = self.expression(object)?;
+        let key = self.expression(key)?;
+        let callee = self.call_value("hypajs_get_property", &[&object, &key]);
+        let array = self.arguments(arguments)?;
+        let text_global = self.bytes(text.as_bytes());
+        let register = self.register();
+        self.line(format_args!(
+            "{register} = call i64 @hypajs_call_method(i64 {callee}, i64 {object}, ptr {array}, i64 {}, \
+             ptr {text_global}, i64 {})",
+            arguments.len(),
+            text.len()
+        ));
+        Ok(register)
+    }
+
+    fn call_value_with_pointer(&mut self, function: &str, pointer: &str, count: usize) -> String {
+        let register = self.register();
+        self.line(format_args!(
+            "{register} = call i64 @{function}(ptr {pointer}, i64 {count})"
+        ));
+        register
     }
 
     /// A new object gets its properties in source order; each key is evaluated before its value.
@@ -602,8 +679,13 @@ impl<'a> Emitter<'a> {
         for argument in arguments {
             values.push(self.expression(argument)?);
         }
+        Ok(self.frame_array(&values))
+    }
+
+    /// Stores the operands in an array in the frame; returns its pointer, `null` for no operands.
+    fn frame_array(&mut self, values: &[String]) -> String {
         if values.is_empty() {
-            return Ok("null".to_owned());
+            return "null".to_owned();
         }
         let array = format!("%args{}", self.next_register);
         self.next_register += 1;
@@ -616,7 +698,7 @@ impl<'a> Emitter<'a> {
             ));
             self.line(format_args!("store i64 {value}, ptr {element}"));
         }
-        Ok(array)
+        array
     }
 
     fn conditional(
@@ -1276,7 +1358,7 @@ mod tests {
 
         assert!(
             function.starts_with(
-                "define internal i64 @function.0(i64 %callee, ptr %arguments, i64 %count) {\nentry:\n  \
+                "define internal i64 @function.0(i64 %callee, i64 %this, ptr %arguments, i64 %count) {\nentry:\n  \
                  %slot.1 = alloca i64\n"
             ),
             "{ir}"
@@ -1532,5 +1614,73 @@ mod tests {
             "{ir}"
         );
         assert!(ir.contains("call i64 @hypajs_object_prototype()"), "{ir}");
+    }
+
+    #[test]
+    fn an_array_literal_passes_its_elements_with_holes_to_the_runtime() {
+        let ir = ir("var a; [1, , a]; [];");
+        let one = Value::from_i32(1).to_bits() as i64;
+        let hole = Value::HOLE.to_bits() as i64;
+
+        assert!(ir.contains("%args1 = alloca [3 x i64]"), "{ir}");
+        assert!(ir.contains(&format!("store i64 {one}, ptr %r2")), "{ir}");
+        assert!(ir.contains(&format!("store i64 {hole}, ptr %r3")), "{ir}");
+        assert!(ir.contains("store i64 %r0, ptr %r4"), "{ir}");
+        assert!(
+            ir.contains("%r5 = call i64 @hypajs_new_array(ptr %args1, i64 3)"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("%r6 = call i64 @hypajs_new_array(ptr null, i64 0)"),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_method_call_reads_the_property_and_passes_the_object_as_this() {
+        let ir = ir("var o; o.f(1);");
+
+        let read = ir
+            .find("%r3 = call i64 @hypajs_get_property(i64 %r0, i64 %r2)")
+            .unwrap_or_else(|| panic!("{ir}"));
+        let call = ir
+            .find(
+                "%r6 = call i64 @hypajs_call_method(i64 %r3, i64 %r0, ptr %args4, i64 1, ptr @name.1, \
+                 i64 3)",
+            )
+            .unwrap_or_else(|| panic!("{ir}"));
+        assert!(read < call, "{ir}");
+        assert!(
+            ir.contains("@name.1 = private unnamed_addr constant [3 x i8] c\"o.f\""),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_for_of_loop_steps_its_iterator_and_reads_the_element() {
+        let ir = ir("var a, x; for (x of a);");
+
+        assert!(
+            ir.contains("%r1 = call i64 @hypajs_iterate(i64 %r0, ptr @name.0, i64 1)"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("%r3 = call zeroext i1 @hypajs_iterator_step(i64 %r2)"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("call i64 @hypajs_iterator_value(i64 %r6)"),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_function_takes_this_before_its_arguments() {
+        let ir = ir("(function () {});");
+
+        assert!(
+            ir.contains("define internal i64 @function.0(i64 %callee, i64 %this, ptr %arguments, i64 %count)"),
+            "{ir}"
+        );
     }
 }

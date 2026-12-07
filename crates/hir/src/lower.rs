@@ -2,13 +2,14 @@ use std::collections::HashMap;
 
 use hypajs_parser::SourceError;
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator,
-    AssignmentTarget, BinaryExpression, BinaryOperator, BindingIdentifier, BindingPattern,
-    CallExpression, Expression, ForStatement, ForStatementInit, FormalParameters, Function,
-    IdentifierReference, LabelIdentifier, LogicalOperator, MemberExpression, ObjectExpression,
-    ObjectMethodKind, ObjectPropertyKind, Program, SimpleAssignmentTarget, Statement,
-    StaticMemberExpression, TemplateLiteral, UnaryExpression, UnaryOperator, UpdateExpression,
-    UpdateOperator, VariableDeclaration, VariableDeclarationKind,
+    Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
+    AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator,
+    BindingIdentifier, BindingPattern, CallExpression, Expression, ForOfStatement, ForStatement,
+    ForStatementInit, ForStatementLeft, FormalParameters, Function, IdentifierReference,
+    LabelIdentifier, LogicalOperator, MemberExpression, ObjectExpression, ObjectMethodKind,
+    ObjectPropertyKind, Program, SimpleAssignmentTarget, Statement, StaticMemberExpression,
+    TemplateLiteral, UnaryExpression, UnaryOperator, UpdateExpression, UpdateOperator,
+    VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 
@@ -394,7 +395,8 @@ impl Lowerer<'_> {
             }
             Statement::WhileStatement(_)
             | Statement::DoWhileStatement(_)
-            | Statement::ForStatement(_) => self.loop_statement(statement, Vec::new(), body),
+            | Statement::ForStatement(_)
+            | Statement::ForOfStatement(_) => self.loop_statement(statement, Vec::new(), body),
             Statement::LabeledStatement(_) => self.labeled(statement, body),
             Statement::BreakStatement(statement) => {
                 if let Some(target) =
@@ -456,7 +458,8 @@ impl Lowerer<'_> {
         match statement {
             Statement::WhileStatement(_)
             | Statement::DoWhileStatement(_)
-            | Statement::ForStatement(_) => self.loop_statement(statement, labels, body),
+            | Statement::ForStatement(_)
+            | Statement::ForOfStatement(_) => self.loop_statement(statement, labels, body),
             _ => {
                 let target = self.enter_target(labels, false);
                 let inner = self.substatement(statement);
@@ -578,8 +581,144 @@ impl Lowerer<'_> {
                 });
             }
             Statement::ForStatement(statement) => self.for_statement(statement, labels, body),
+            Statement::ForOfStatement(statement) => self.for_of_statement(statement, labels, body),
             _ => unreachable!("only loops are lowered as loops"),
         }
+    }
+
+    /// `for (target of value) body` lowers to a loop over an iterator in a temporary. A `let` or `const` target gets
+    /// its own scope: `value` is evaluated in it, before the variable is initialized, and each iteration enters it
+    /// afresh, so each has its own variable.
+    fn for_of_statement(
+        &mut self,
+        statement: &ForOfStatement<'_>,
+        labels: Vec<String>,
+        body: &mut Vec<Stmt>,
+    ) {
+        if statement.r#await {
+            self.unsupported(statement.span.start, "`for await`");
+            return;
+        }
+        let declaration = match &statement.left {
+            ForStatementLeft::VariableDeclaration(declaration) => Some(&**declaration),
+            _ => None,
+        };
+        let lexical =
+            declaration.filter(|declaration| declaration.kind != VariableDeclarationKind::Var);
+        if let Some(declaration) = lexical {
+            self.enter_scope(&[declaration], &[&statement.body]);
+        }
+        let iterator = self.new_slot(SlotKind::Temp, None);
+        let value = self.expression(&statement.right);
+        let text = self.iterable_text(&statement.right);
+        let load_iterator = || {
+            Box::new(Expr::Load {
+                slot: iterator,
+                tdz: Tdz::Never,
+            })
+        };
+        let start = Stmt::Expr(Expr::Store {
+            slot: iterator,
+            value: Box::new(Expr::Iterate {
+                value: Box::new(value),
+                text,
+            }),
+            tdz: Tdz::Never,
+        });
+        let element = Expr::IteratorValue(load_iterator());
+        let assign = match declaration {
+            Some(declaration) => self.for_of_declaration(declaration, element),
+            None => self.for_of_target(&statement.left, element),
+        };
+        let target = self.enter_target(labels, true);
+        let inner = self.substatement(&statement.body);
+        self.targets.pop();
+        let mut iteration: Vec<Stmt> = assign.into_iter().collect();
+        iteration.extend(inner);
+        let (start, iteration) = match lexical {
+            Some(_) => {
+                let scope = self
+                    .scopes
+                    .pop()
+                    .expect("the declaration's scope was entered above");
+                (
+                    self.with_cells(&scope, vec![start]),
+                    self.with_cells(&scope, iteration),
+                )
+            }
+            None => (vec![start], iteration),
+        };
+        body.extend(start);
+        body.push(Stmt::Loop {
+            target,
+            test: Some(Expr::IteratorStep(load_iterator())),
+            update: None,
+            body: iteration,
+            test_first: true,
+            fresh: Vec::new(),
+        });
+    }
+
+    /// The statement that stores the element in the variable a `for`-`of` declaration declares.
+    fn for_of_declaration(
+        &mut self,
+        declaration: &VariableDeclaration<'_>,
+        element: Expr,
+    ) -> Option<Stmt> {
+        let Some(kind) = slot_kind(declaration.kind) else {
+            self.unsupported(declaration.span.start, "a `using` declaration");
+            return None;
+        };
+        let [declarator] = declaration.declarations.as_slice() else {
+            return None;
+        };
+        let BindingPattern::BindingIdentifier(id) = &declarator.id else {
+            self.unsupported(declarator.id.span().start, "destructuring");
+            return None;
+        };
+        let scope = if kind == SlotKind::Var {
+            self.scopes.first()
+        } else {
+            self.scopes.last()
+        };
+        let slot = scope
+            .and_then(|scope| scope.get(id.name.as_str()))
+            .copied()?;
+        if kind == SlotKind::Var {
+            return Some(Stmt::Expr(Expr::Store {
+                slot,
+                value: Box::new(element),
+                tdz: Tdz::Never,
+            }));
+        }
+        self.initialized[slot.index()] = true;
+        Some(Stmt::Init {
+            slot,
+            value: element,
+        })
+    }
+
+    /// The statement that assigns the element to the variable or property a `for`-`of` loop names.
+    fn for_of_target(&mut self, left: &ForStatementLeft<'_>, element: Expr) -> Option<Stmt> {
+        let target = left.as_assignment_target()?;
+        if let Some(member) = target.as_member_expression() {
+            let (object, key) = self.member(member)?;
+            return Some(Stmt::Expr(Expr::Set {
+                object: Box::new(object),
+                key: Box::new(key),
+                value: Box::new(element),
+            }));
+        }
+        let AssignmentTarget::AssignmentTargetIdentifier(identifier) = target else {
+            self.unsupported(target.span().start, assignment_target_name(target));
+            return None;
+        };
+        let (slot, tdz) = self.writable_slot(identifier)?;
+        Some(Stmt::Expr(Expr::Store {
+            slot,
+            value: Box::new(element),
+            tdz,
+        }))
     }
 
     /// A `for` whose header declares `let` or `const` lowers to a block with the declaration and the loop. The loop
@@ -716,6 +855,7 @@ impl Lowerer<'_> {
                 key: Box::new(self.expression(&member.expression)),
             },
             Expression::ObjectExpression(object) => self.object_literal(object),
+            Expression::ArrayExpression(array) => self.array_literal(array),
             Expression::Identifier(identifier) => self.read(identifier),
             Expression::UnaryExpression(unary) => self.unary(unary),
             Expression::BinaryExpression(binary) => self.binary(binary),
@@ -819,6 +959,25 @@ impl Lowerer<'_> {
             properties.push(Property::Init { key, value });
         }
         Expr::Object(properties)
+    }
+
+    /// The elements of an array literal in source order; an elision is a hole.
+    fn array_literal(&mut self, array: &ArrayExpression<'_>) -> Expr {
+        let mut elements = Vec::with_capacity(array.elements.len());
+        for element in &array.elements {
+            match element {
+                ArrayExpressionElement::SpreadElement(spread) => {
+                    self.unsupported(spread.span.start, "a spread element");
+                }
+                ArrayExpressionElement::Elision(_) => elements.push(None),
+                _ => {
+                    if let Some(expression) = element.as_expression() {
+                        elements.push(Some(self.expression(expression)));
+                    }
+                }
+            }
+        }
+        Expr::Array(elements)
     }
 
     /// The object and the key of a property reference.
@@ -1371,13 +1530,25 @@ impl Lowerer<'_> {
         Some((slot, self.tdz(slot, outside)))
     }
 
-    /// A call through a property is a method call, which needs `this`; only `console.log(...)` is one.
+    /// A call through a property is a method call, which passes the object as `this`. `console.log(...)` is the only
+    /// method of `console`.
     fn call(&mut self, call: &CallExpression<'_>) -> Expr {
         if !call.optional && self.is_console_log(&call.callee) {
             return Expr::ConsoleLog(self.arguments(call));
         }
-        if call.optional || call.callee.without_parentheses().is_member_expression() {
+        if call.optional || self.is_console_method(&call.callee) {
             return self.unsupported(call.span.start, "a call other than `console.log(...)`");
+        }
+        if let Some(member) = call.callee.without_parentheses().as_member_expression() {
+            let Some((object, key)) = self.member(member) else {
+                return Expr::Undefined;
+            };
+            return Expr::CallMethod {
+                object: Box::new(object),
+                key: Box::new(key),
+                arguments: self.arguments(call),
+                text: self.callee_text(&call.callee),
+            };
         }
         let callee = self.expression(&call.callee);
         Expr::Call {
@@ -1415,8 +1586,49 @@ impl Lowerer<'_> {
             Expression::BooleanLiteral(literal) => literal.value.to_string(),
             Expression::NullLiteral(_) => "null".to_owned(),
             Expression::CallExpression(call) => format!("{}(...)", self.callee_text(&call.callee)),
+            Expression::StaticMemberExpression(member) => {
+                format!(
+                    "{}.{}",
+                    self.callee_text(&member.object),
+                    member.property.name
+                )
+            }
+            Expression::ComputedMemberExpression(member) => {
+                let object = self.callee_text(&member.object);
+                match member.expression.without_parentheses() {
+                    Expression::StringLiteral(key) => format!("{object}.{}", key.value.display()),
+                    key => format!("{object}[{}]", self.callee_text(key)),
+                }
+            }
             _ => "(intermediate value)".to_owned(),
         }
+    }
+
+    /// How V8 names a value that is not iterable in its TypeError.
+    fn iterable_text(&self, value: &Expression<'_>) -> String {
+        match value.without_parentheses() {
+            Expression::CallExpression(call) => format!(
+                "{} is not a function or its return value",
+                self.callee_text(&call.callee)
+            ),
+            Expression::ObjectExpression(object) if object.properties.is_empty() => "{}".to_owned(),
+            Expression::ObjectExpression(_) => "{(intermediate value)}".to_owned(),
+            value => self.callee_text(value),
+        }
+    }
+
+    /// `console.<name>(...)` other than `console.log`, where the program declares no `console` of its own.
+    fn is_console_method(&self, callee: &Expression<'_>) -> bool {
+        callee
+            .without_parentheses()
+            .as_member_expression()
+            .is_some_and(|member| {
+                member
+                    .object()
+                    .without_parentheses()
+                    .is_specific_id("console")
+            })
+            && matches!(self.find("console"), Binding::Missing)
     }
 
     fn is_console_log(&self, callee: &Expression<'_>) -> bool {
@@ -1499,6 +1711,14 @@ fn var_names<'a>(statement: &'a Statement<'_>, names: &mut Vec<(&'a str, u32)>) 
         Statement::DoWhileStatement(statement) => var_names(&statement.body, names),
         Statement::ForStatement(statement) => {
             if let Some(ForStatementInit::VariableDeclaration(declaration)) = &statement.init
+                && declaration.kind == VariableDeclarationKind::Var
+            {
+                names.extend(bound_names(declaration));
+            }
+            var_names(&statement.body, names);
+        }
+        Statement::ForOfStatement(statement) => {
+            if let ForStatementLeft::VariableDeclaration(declaration) = &statement.left
                 && declaration.kind == VariableDeclarationKind::Var
             {
                 names.extend(bound_names(declaration));
@@ -1866,8 +2086,13 @@ mod tests {
         for (source, construct) in [
             ("switch (1) {}", "a `switch` statement"),
             ("var o; for (var k in o) {}", "a `for`-`in` loop"),
-            ("var o; for (var v of o) {}", "a `for`-`of` loop"),
-            ("L: for (var v of 1) {}", "a `for`-`of` loop"),
+            ("var o; for (var [v] of o) {}", "destructuring"),
+            ("var o, v; for ([v] of o) {}", "destructuring"),
+            (
+                "async function f(o) { for await (var v of o) {} }",
+                "an async function",
+            ),
+            ("var o; [...o];", "a spread element"),
             (
                 "if (1) { function f() {} }",
                 "a function declaration in a block",
@@ -1878,14 +2103,12 @@ mod tests {
             ("(function (...a) {});", "a rest parameter"),
             ("((a, [b]) => a);", "destructuring"),
             ("(function () { arguments; });", "`arguments`"),
-            ("var o; o.f();", "a call other than `console.log(...)`"),
             ("class A {}", "a class declaration"),
             ("throw 1;", "`throw`"),
             ("var t; t`a`;", "a tagged template"),
             ("var o; o?.length;", "optional chaining"),
             ("1n;", "a BigInt literal"),
             ("/a/;", "a regular expression literal"),
-            ("[1];", "an array literal"),
             ("({ f() {} });", "a method in an object literal"),
             ("({ get a() {} });", "a getter"),
             ("({ set a(v) {} });", "a setter"),
@@ -1903,10 +2126,6 @@ mod tests {
             ("console.error(1);", "a call other than `console.log(...)`"),
             ("console?.log(1);", "optional chaining"),
             ("console.log?.(1);", "optional chaining"),
-            (
-                "var console; console.log(1);",
-                "a call other than `console.log(...)`",
-            ),
             ("var a; console.log(...a);", "a spread argument"),
             ("var a, b; [a] = b;", "destructuring"),
             ("let [a] = 1;", "destructuring"),
@@ -1970,7 +2189,7 @@ mod tests {
 
     #[test]
     fn every_error_is_reported_in_source_order() {
-        let errors = errors("switch (1) {}\nconst c = 1;\nc = [1];\n");
+        let errors = errors("switch (1) {}\nconst c = 1;\nc = 1n;\n");
         let positions: Vec<(usize, usize)> = errors
             .iter()
             .map(|error| {
@@ -1984,7 +2203,7 @@ mod tests {
 
     #[test]
     fn right_hand_side_of_a_rejected_assignment_is_still_checked() {
-        let errors = errors("const c = 1;\nc = q;\nr = [1];\n");
+        let errors = errors("const c = 1;\nc = q;\nr = 1n;\n");
         let messages: Vec<&str> = errors.iter().map(|error| error.message.as_str()).collect();
 
         assert_eq!(
@@ -1993,7 +2212,7 @@ mod tests {
                 "cannot assign to `c` because it is a constant",
                 "`q` is not supported yet: it is not declared in this file",
                 "`r` is not supported yet: it is not declared in this file",
-                "an array literal is not supported yet"
+                "a BigInt literal is not supported yet"
             ]
         );
     }
@@ -2536,6 +2755,102 @@ mod tests {
                 r#"expr (sequence (store $1 (load $0:o)) (set (load $1) "x" (add (to-number (get (load $1) "x")) 1)))"#,
                 r#"expr (sequence (store $3 (load $0:o)) (set (load $3) "y" (sub (store $2 (to-number (get (load $3) "y"))) 1)) (load $2))"#
             ]
+        );
+    }
+
+    #[test]
+    fn array_literals_list_their_elements_and_holes_in_order() {
+        assert_eq!(
+            body("var x; [1, , x, [], ]; [,]; [];"),
+            [
+                "expr (array 1 hole (load $0:x) (array))",
+                "expr (array hole)",
+                "expr (array)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_through_a_property_is_a_method_call() {
+        assert_eq!(
+            body("var o, k; o.f(1, 2); o[k](); var console; console.log(1);"),
+            [
+                r#"expr (call-method (load $0:o) "f" 1 2)"#,
+                "expr (call-method (load $0:o) (load $1:k))",
+                r#"expr (call-method (load $2:console) "log" 1)"#
+            ]
+        );
+    }
+
+    fn texts(source: &str) -> Vec<String> {
+        let program = lower(source).expect("lowers");
+        let mut texts = Vec::new();
+        for statement in &program.body {
+            let Stmt::Expr(expression) = statement else {
+                continue;
+            };
+            let text = match expression {
+                Expr::CallMethod { text, .. } => text,
+                Expr::Store { value, .. } => match &**value {
+                    Expr::Iterate { text, .. } => text,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            texts.push(text.clone());
+        }
+        texts
+    }
+
+    #[test]
+    fn a_method_and_an_iterable_are_named_like_v8() {
+        assert_eq!(
+            texts("var o, k, f; o.a.b(); o['x'](); o[0](); o[k](); o.f(1)(); f().g();"),
+            ["o.a.b", "o.x", "o[0]", "o[k]", "f(...).g"]
+        );
+        assert_eq!(
+            texts(
+                "var o, f; for (var x of o.a) {} for (x of f()) {} for (x of {}) {} for (x of 5) {}"
+            ),
+            ["o.a", "f is not a function or its return value", "{}", "5"]
+        );
+    }
+
+    #[test]
+    fn for_of_loops_over_an_iterator_in_a_temporary() {
+        assert_eq!(
+            body("var a, o; for (var x of a) continue; for (o.p of a);"),
+            [
+                "expr (store $3 (iterate (load $0:a)))",
+                "loop #0 while (iterator-step (load $3))",
+                "expr (store $2:x (iterator-value (load $3)))",
+                "continue #0",
+                "expr (store $4 (iterate (load $0:a)))",
+                "loop #1 while (iterator-step (load $4))",
+                r#"expr (set (load $1:o) "p" (iterator-value (load $4)))"#
+            ]
+        );
+    }
+
+    #[test]
+    fn a_for_of_let_is_new_in_every_iteration_and_in_its_tdz_in_the_value() {
+        assert_eq!(
+            text("for (let x of x) (() => x);"),
+            "slots\n  $0 let x captured\n  $1 temp\nbody\n  cell $0:x\n  expr (store $1 (iterate (load-tdz $0:x)))\n  \
+             loop #0 while (iterator-step (load $1))\n    cell $0:x\n    init $0:x (iterator-value (load $1))\n    \
+             expr (function #0)\nfunction #0\n  captures $0:x\n  body\n    return (load-checked $0:x)\n"
+        );
+    }
+
+    #[test]
+    fn assigning_to_a_const_in_a_for_of_head_is_an_error() {
+        assert_eq!(
+            messages("const c = 1; for (c of []);"),
+            [(
+                1,
+                19,
+                "cannot assign to `c` because it is a constant".to_owned()
+            )]
         );
     }
 

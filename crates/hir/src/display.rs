@@ -264,6 +264,38 @@ impl Display for ExprText<'_> {
                 }
                 f.write_str(")")
             }
+            Expr::CallMethod {
+                object,
+                key,
+                arguments,
+                ..
+            } => {
+                write!(
+                    f,
+                    "(call-method {} {}",
+                    program.expr(object),
+                    program.expr(key)
+                )?;
+                for argument in arguments {
+                    write!(f, " {}", program.expr(argument))?;
+                }
+                f.write_str(")")
+            }
+            Expr::Array(elements) => {
+                f.write_str("(array")?;
+                for element in elements {
+                    match element {
+                        Some(element) => write!(f, " {}", program.expr(element))?,
+                        None => f.write_str(" hole")?,
+                    }
+                }
+                f.write_str(")")
+            }
+            Expr::Iterate { value, .. } => write!(f, "(iterate {})", program.expr(value)),
+            Expr::IteratorStep(iterator) => write!(f, "(iterator-step {})", program.expr(iterator)),
+            Expr::IteratorValue(iterator) => {
+                write!(f, "(iterator-value {})", program.expr(iterator))
+            }
         }
     }
 }

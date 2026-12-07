@@ -1,5 +1,6 @@
 use std::fmt::Write;
 
+use crate::array::{Array, array_prototype};
 use crate::convert::{to_number, to_string};
 use crate::function::Function;
 use crate::object::{ObjectHeader, PropertyKey, function_prototype, object_prototype};
@@ -70,6 +71,8 @@ const BREAK_LENGTH: usize = 80;
 const COMPACT: usize = 3;
 /// A string longer than this, and too long for the line, prints as one quoted part per line.
 const MIN_LINE_WIDTH: usize = 16;
+/// The number of array elements `util.inspect` prints before `... n more items`.
+const MAX_ARRAY_LENGTH: usize = 100;
 
 /// The text Node's `util.inspect` gives for a value. Unlike ToString, negative zero prints as `-0`, strings are
 /// quoted, and objects list their properties.
@@ -79,6 +82,13 @@ pub fn inspect(value: Value) -> String {
 
 fn inspect_units(value: Value, depth: isize) -> Vec<u16> {
     Inspector::new(depth).value(value, 0)
+}
+
+/// `util.inspect` with `showHidden`, as `%o` prints: an array also lists its `length`.
+fn inspect_hidden(value: Value, depth: isize) -> Vec<u16> {
+    let mut inspector = Inspector::new(depth);
+    inspector.show_hidden = true;
+    inspector.value(value, 0)
 }
 
 fn utf16(text: &str) -> Vec<u16> {
@@ -96,6 +106,8 @@ struct Inspector {
     seen: Vec<&'static ObjectHeader>,
     /// The objects found inside themselves; `[Circular *n]` names the one at `n - 1`.
     circular: Vec<&'static ObjectHeader>,
+    /// Whether an array lists its `length`, which is not enumerable.
+    show_hidden: bool,
 }
 
 impl Inspector {
@@ -106,6 +118,7 @@ impl Inspector {
             current_depth: 0,
             seen: Vec::new(),
             circular: Vec::new(),
+            show_hidden: false,
         }
     }
 
@@ -173,6 +186,9 @@ impl Inspector {
     }
 
     fn object(&mut self, object: &'static ObjectHeader, recurse: usize) -> Vec<u16> {
+        if let Some(array) = object.as_array() {
+            return self.array(object, array, recurse);
+        }
         let entries = object.own_properties();
         let constructor = constructor_name(object);
         let mut base = Vec::new();
@@ -212,19 +228,94 @@ impl Inspector {
             .map(|(key, value)| self.property(key, value, recurse))
             .collect();
         self.seen.pop();
-        if let Some(position) = self
+        let base = self.reference(object, base);
+        self.reduce(output, &base, &open, "}", None, recurse)
+    }
+
+    /// Node's `formatList` for an array: the elements with `<n empty items>` for holes, at most 100 of them, then
+    /// its other own properties. The prefix names a prototype other than `Array.prototype`.
+    fn array(
+        &mut self,
+        object: &'static ObjectHeader,
+        array: &'static Array,
+        recurse: usize,
+    ) -> Vec<u16> {
+        let length = array.length();
+        let named = object.own_named_properties();
+        let constructor = constructor_name(object);
+        let mut open = match &constructor {
+            Some(name) if name == &utf16("Array") => Vec::new(),
+            Some(name) => [name.as_slice(), &utf16(&format!("({length}) "))].concat(),
+            None => utf16(&format!("[Array({length}): null prototype] ")),
+        };
+        open.push(u16::from(b'['));
+        if length == 0 && named.is_empty() && !self.show_hidden {
+            open.push(u16::from(b']'));
+            return open;
+        }
+        if recurse as isize > self.depth {
+            return match constructor {
+                Some(name) => [utf16("["), name, utf16("]")].concat(),
+                None => utf16("[Array: null prototype]"),
+            };
+        }
+        let recurse = recurse + 1;
+        self.seen.push(object);
+        self.current_depth = recurse;
+        let mut output: Vec<Vec<u16>> = Vec::new();
+        let max = (length as usize).min(MAX_ARRAY_LENGTH);
+        let mut index: u64 = 0;
+        for (element, value) in array.elements() {
+            if output.len() >= max {
+                break;
+            }
+            let element = u64::from(element);
+            if element != index {
+                output.push(count_text("<", element - index, " empty item", ">"));
+                index = element;
+                if output.len() == max {
+                    break;
+                }
+            }
+            self.indentation += 2;
+            output.push(self.value(value, recurse));
+            self.indentation -= 2;
+            index += 1;
+        }
+        let remaining = u64::from(length) - index;
+        if remaining > 0 {
+            output.push(if output.len() == max {
+                count_text("... ", remaining, " more item", "")
+            } else {
+                count_text("<", remaining, " empty item", ">")
+            });
+        }
+        if self.show_hidden {
+            output.push(utf16(&format!("[length]: {length}")));
+        }
+        for (key, value) in named {
+            output.push(self.property(key, value, recurse));
+        }
+        self.seen.pop();
+        let base = self.reference(object, Vec::new());
+        self.reduce(output, &base, &open, "]", Some(array), recurse)
+    }
+
+    /// Puts `<ref *n>` in front of `base` when the object was found inside itself.
+    fn reference(&self, object: &'static ObjectHeader, base: Vec<u16>) -> Vec<u16> {
+        let Some(position) = self
             .circular
             .iter()
             .position(|&found| std::ptr::eq(found, object))
-        {
-            let reference = utf16(&format!("<ref *{}>", position + 1));
-            base = if base.is_empty() {
-                reference
-            } else {
-                [reference, utf16(" "), base].concat()
-            };
+        else {
+            return base;
+        };
+        let reference = utf16(&format!("<ref *{}>", position + 1));
+        if base.is_empty() {
+            reference
+        } else {
+            [reference, utf16(" "), base].concat()
         }
-        self.reduce(&output, &base, &open, recurse)
     }
 
     fn property(&mut self, key: PropertyKey, value: Value, recurse: usize) -> Vec<u16> {
@@ -243,21 +334,35 @@ impl Inspector {
     }
 
     /// Node's `reduceToSingleString`: one line when the object nests few levels and the entries fit, otherwise one
-    /// entry per line.
-    fn reduce(&self, output: &[Vec<u16>], base: &[u16], open: &[u16], recurse: usize) -> Vec<u16> {
+    /// entry per line. The entries of an array with more than six of them are grouped into columns first; grouped
+    /// entries never share one line.
+    fn reduce(
+        &self,
+        output: Vec<Vec<u16>>,
+        base: &[u16],
+        open: &[u16],
+        close: &str,
+        array: Option<&'static Array>,
+        recurse: usize,
+    ) -> Vec<u16> {
+        let entries = output.len();
+        let output = match array {
+            Some(array) if entries > 6 => self.group(output, array),
+            _ => output,
+        };
         let mut text = base.to_vec();
         if !base.is_empty() {
             text.push(u16::from(b' '));
         }
         text.extend_from_slice(open);
-        if self.current_depth.saturating_sub(recurse) < COMPACT {
+        if self.current_depth.saturating_sub(recurse) < COMPACT && entries == output.len() {
             let start = output.len() + self.indentation + open.len() + base.len() + 10;
-            if is_below_break_length(output, start, base) {
+            if is_below_break_length(&output, start, base) {
                 let joined = output.join(utf16(", ").as_slice());
                 if !joined.contains(&u16::from(b'\n')) {
                     text.push(u16::from(b' '));
                     text.extend(joined);
-                    text.extend(utf16(" }"));
+                    text.extend(utf16(&format!(" {close}")));
                     return text;
                 }
             }
@@ -265,9 +370,100 @@ impl Inspector {
         let indentation = format!("\n{}", " ".repeat(self.indentation));
         text.extend(utf16(&format!("{indentation}  ")));
         text.extend(output.join(utf16(&format!(",{indentation}  ")).as_slice()));
-        text.extend(utf16(&format!("{indentation}}}")));
+        text.extend(utf16(&format!("{indentation}{close}")));
         text
     }
+
+    /// Node's `groupArrayElements`: short entries of similar width go into as many aligned columns as fit a rough
+    /// square, numbers aligned right and anything else left.
+    fn group(&self, output: Vec<Vec<u16>>, array: &'static Array) -> Vec<Vec<u16>> {
+        const SEPARATOR_SPACE: usize = 2;
+        let mut output_length = output.len();
+        if MAX_ARRAY_LENGTH < output.len() {
+            output_length -= 1;
+        }
+        let lengths: Vec<usize> = output.iter().map(Vec::len).collect();
+        let total_length: usize = lengths[..output_length]
+            .iter()
+            .map(|length| length + SEPARATOR_SPACE)
+            .sum();
+        let max_length = lengths[..output_length].iter().copied().max().unwrap_or(0);
+        let actual_max = max_length + SEPARATOR_SPACE;
+        if actual_max * 3 + self.indentation >= BREAK_LENGTH
+            || (total_length as f64 / actual_max as f64 <= 5.0 && max_length > 6)
+        {
+            return output;
+        }
+        let average_bias = (actual_max as f64 - total_length as f64 / output.len() as f64).sqrt();
+        let biased_max = (actual_max as f64 - 3.0 - average_bias).max(1.0);
+        let columns = [
+            ((2.5 * biased_max * output_length as f64).sqrt() / biased_max).round() as usize,
+            (BREAK_LENGTH - self.indentation) / actual_max,
+            COMPACT * 4,
+            15,
+        ]
+        .into_iter()
+        .min()
+        .expect("four bounds");
+        if columns <= 1 {
+            return output;
+        }
+        let line_lengths: Vec<usize> = (0..columns)
+            .map(|column| {
+                lengths[..output_length]
+                    .iter()
+                    .skip(column)
+                    .step_by(columns)
+                    .copied()
+                    .max()
+                    .unwrap_or(0)
+                    + SEPARATOR_SPACE
+            })
+            .collect();
+        let numbers = (0..output.len()).all(|index| {
+            u32::try_from(index)
+                .ok()
+                .and_then(|index| array.element(index))
+                .is_some_and(|value| matches!(value.kind(), Kind::Int32(_) | Kind::Double(_)))
+        });
+        let mut grouped = Vec::new();
+        for start in (0..output_length).step_by(columns) {
+            let end = (start + columns).min(output_length);
+            let mut line = Vec::new();
+            for index in start..end - 1 {
+                let cell = [output[index].as_slice(), &utf16(", ")].concat();
+                line.extend(pad(cell, line_lengths[index - start], numbers));
+            }
+            let last = end - 1;
+            if numbers {
+                let width = line_lengths[last - start] - SEPARATOR_SPACE;
+                line.extend(pad(output[last].clone(), width, true));
+            } else {
+                line.extend_from_slice(&output[last]);
+            }
+            grouped.push(line);
+        }
+        if MAX_ARRAY_LENGTH < output.len() {
+            grouped.push(output[output_length].clone());
+        }
+        grouped
+    }
+}
+
+/// Pads `text` with spaces to `width` units, in front when `start` is set and behind otherwise.
+fn pad(text: Vec<u16>, width: usize, start: bool) -> Vec<u16> {
+    let padding = vec![u16::from(b' '); width.saturating_sub(text.len())];
+    if start {
+        [padding, text].concat()
+    } else {
+        [text, padding].concat()
+    }
+}
+
+/// `<n empty items>` or `... n more items`, singular for one.
+fn count_text(before: &str, count: u64, noun: &str, after: &str) -> Vec<u16> {
+    let plural = if count > 1 { "s" } else { "" };
+    utf16(&format!("{before}{count}{noun}{plural}{after}"))
 }
 
 fn is_below_break_length(output: &[Vec<u16>], start: usize, base: &[u16]) -> bool {
@@ -314,9 +510,9 @@ fn function_base(function: &Function, constructor: Option<&[u16]>) -> Vec<u16> {
     base
 }
 
-/// The name of the constructor `util.inspect` shows in front of an object: `Object` or `Function` when the
-/// prototype chain reaches `Object.prototype` or `Function.prototype`, `None` for an object whose prototype is
-/// `null`. A chain that ends in `null` further up shows its first prototype as Node does.
+/// The name of the constructor `util.inspect` shows in front of an object: `Object`, `Function` or `Array` when the
+/// prototype chain reaches `Object.prototype`, `Function.prototype` or `Array.prototype`, `None` for an object whose
+/// prototype is `null`. A chain that ends in `null` further up shows its first prototype as Node does.
 fn constructor_name(object: &'static ObjectHeader) -> Option<Vec<u16>> {
     let mut current = Some(object);
     let mut first_prototype = None;
@@ -327,6 +523,9 @@ fn constructor_name(object: &'static ObjectHeader) -> Option<Vec<u16>> {
             }
             if std::ptr::eq(link, function_prototype()) {
                 return Some(utf16("Function"));
+            }
+            if std::ptr::eq(link, array_prototype()) {
+                return Some(utf16("Array"));
             }
         }
         current = link.prototype();
@@ -428,6 +627,17 @@ fn json_value(
             return Err(Circular);
         }
         stack.push(object);
+        if let Some(array) = object.as_array() {
+            let mut elements = Vec::new();
+            for index in 0..array.length() {
+                let element = array.element(index).unwrap_or(Value::UNDEFINED);
+                elements.push(json_value(element, stack)?.unwrap_or_else(|| utf16("null")));
+            }
+            stack.pop();
+            return Ok(Some(
+                [utf16("["), elements.join(utf16(",").as_slice()), utf16("]")].concat(),
+            ));
+        }
         let mut members = Vec::new();
         for (key, value) in object.own_properties() {
             if let Some(text) = json_value(value, stack)? {
@@ -493,7 +703,7 @@ fn format_specifier(specifier: u16, value: Value) -> Option<Vec<u16>> {
         b'i' => number(parse_int(&text(value))),
         b'f' => number(parse_float(&text(value))),
         b'j' => json(value),
-        b'o' => inspect_units(value, DEPTH_OF_O),
+        b'o' => inspect_hidden(value, DEPTH_OF_O),
         b'O' => inspect_units(value, DEFAULT_DEPTH),
         b'c' => Vec::new(),
         _ => return None,
@@ -771,7 +981,7 @@ mod tests {
         );
     }
 
-    unsafe extern "C" fn no_code(_: Value, _: *const Value, _: usize) -> Value {
+    unsafe extern "C" fn no_code(_: Value, _: Value, _: *const Value, _: usize) -> Value {
         Value::UNDEFINED
     }
 
@@ -1002,6 +1212,108 @@ mod tests {
         assert_eq!(
             console_log_line(&[string("%o"), deep]),
             "{\n  a: { b: { c: { d: {} } } }\n}\n"
+        );
+    }
+
+    fn array(values: &[Value]) -> Value {
+        Array::from_values(values).as_value()
+    }
+
+    fn numbers(count: i32) -> Value {
+        array(&(0..count).map(Value::from_i32).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn an_array_prints_its_elements_holes_and_named_properties() {
+        let named = array(&[Value::from_i32(1)]);
+        set(named, "x", Value::TRUE);
+        let sparse = array(&[]);
+        set(sparse, "3", string("d"));
+
+        assert_eq!(inspect(array(&[])), "[]");
+        assert_eq!(
+            inspect(array(&[Value::from_i32(1), string("a"), Value::NULL])),
+            "[ 1, 'a', null ]"
+        );
+        assert_eq!(
+            inspect(array(&[
+                Value::HOLE,
+                Value::from_i32(1),
+                Value::HOLE,
+                Value::HOLE
+            ])),
+            "[ <1 empty item>, 1, <2 empty items> ]"
+        );
+        assert_eq!(inspect(sparse), "[ <3 empty items>, 'd' ]");
+        assert_eq!(inspect(named), "[ 1, x: true ]");
+    }
+
+    #[test]
+    fn arrays_deeper_than_two_levels_print_as_their_kind() {
+        let deep = array(&[array(&[array(&[array(&[Value::from_i32(1)])])])]);
+
+        assert_eq!(inspect(deep), "[ [ [ [Array] ] ] ]");
+    }
+
+    #[test]
+    fn an_array_inside_itself_prints_as_a_numbered_reference() {
+        let value = array(&[Value::from_i32(1)]);
+        set(value, "1", value);
+
+        assert_eq!(inspect(value), "<ref *1> [ 1, [Circular *1] ]");
+    }
+
+    #[test]
+    fn more_than_six_short_entries_are_grouped_into_columns() {
+        assert_eq!(inspect(numbers(6)), "[ 0, 1, 2, 3, 4, 5 ]");
+        assert_eq!(inspect(numbers(7)), "[\n  0, 1, 2, 3,\n  4, 5, 6\n]");
+        let words = array(&[
+            string("a"),
+            string("bb"),
+            string("c"),
+            string("d"),
+            string("e"),
+            string("f"),
+            string("g"),
+        ]);
+        assert_eq!(
+            inspect(words),
+            "[\n  'a', 'bb', 'c',\n  'd', 'e',  'f',\n  'g'\n]"
+        );
+    }
+
+    #[test]
+    fn at_most_one_hundred_elements_are_printed() {
+        let text = inspect(numbers(101));
+
+        assert!(
+            text.ends_with("  96, 97, 98, 99,\n  ... 1 more item\n]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_prototype_of_an_array_decides_its_prefix() {
+        let orphan = array(&[Value::from_i32(1)]);
+        set(orphan, "__proto__", Value::NULL);
+
+        assert_eq!(inspect(orphan), "[Array(1): null prototype] [ 1 ]");
+        assert_eq!(inspect(array_prototype().as_value()), "Object(0) []");
+    }
+
+    #[test]
+    fn format_specifiers_print_arrays_like_node() {
+        let value = array(&[
+            Value::from_i32(1),
+            Value::UNDEFINED,
+            Value::HOLE,
+            array(&[Value::from_i32(2)]),
+        ]);
+
+        assert_eq!(
+            console_log_line(&[string("%j|%o|%s"), value, value, value]),
+            "[1,null,null,[2]]|[ 1, undefined, <1 empty item>, [ 2, [length]: 1 ], [length]: 4 ]|\
+             [ 1, undefined, <1 empty item>, [Array] ]\n"
         );
     }
 }

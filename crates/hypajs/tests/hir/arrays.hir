@@ -1,0 +1,25 @@
+slots
+  $0 const a
+  $1 let y
+  $2 var v
+  $3 const x
+  $4 temp
+  $5 temp
+  $6 temp
+body
+  init $0:a (array 1 hole "three" (array 4))
+  expr (set (load $0:a) 4 5)
+  expr (set (load $0:a) "length" 2)
+  expr (call-method (load $0:a) "push" (call-method (load $0:a) "pop"))
+  expr (store $4 (iterate (load $0:a)))
+  loop #0 while (iterator-step (load $4))
+    init $3:x (iterator-value (load $4))
+    expr (console.log (load $3:x))
+  init $1:y undefined
+  expr (store $5 (iterate "ab"))
+  loop #1 while (iterator-step (load $5))
+    expr (store $1:y (iterator-value (load $5)))
+  expr (store $6 (iterate (array (load $0:a))))
+  loop #2 while (iterator-step (load $6))
+    expr (store $2:v (iterator-value (load $6)))
+    continue #2

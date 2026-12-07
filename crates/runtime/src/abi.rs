@@ -2,6 +2,7 @@
 
 use std::io::{self, Write};
 
+use crate::array::{Array, ArrayIterator};
 use crate::convert::{self, TypeOf};
 use crate::error::JsError;
 use crate::function::{self, Cell, Code, Function};
@@ -116,6 +117,57 @@ pub extern "C" fn hypajs_init_prototype(object: Value, prototype: Value) {
 #[unsafe(no_mangle)]
 pub extern "C" fn hypajs_object_prototype() -> Value {
     object::object_prototype().as_value()
+}
+
+/// Allocates the array of an array literal with the `count` values as its elements; [`Value::HOLE`] leaves a hole.
+///
+/// # Safety
+///
+/// `values` points to `count` initialised values, or `count` is 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hypajs_new_array(values: *const Value, count: usize) -> Value {
+    let values = if count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(values, count) }
+    };
+    Array::from_values(values).as_value()
+}
+
+/// The iterator of a `for`-`of` loop over `value`. Throws an uncaught TypeError when `value` is not iterable; `text`
+/// names it in the message.
+///
+/// # Safety
+///
+/// `text` points to `length` bytes of UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hypajs_iterate(value: Value, text: *const u8, length: usize) -> Value {
+    match ArrayIterator::new(value) {
+        Some(iterator) => iterator.as_value(),
+        None => {
+            let text = unsafe { std::slice::from_raw_parts(text, length) };
+            JsError::TypeError(format!("{} is not iterable", String::from_utf8_lossy(text))).throw()
+        }
+    }
+}
+
+/// Moves the iterator that `hypajs_iterate` made to its next element; returns whether there is one.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_iterator_step(iterator: Value) -> bool {
+    iterator_of(iterator).step()
+}
+
+/// The element the iterator moved to last.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_iterator_value(iterator: Value) -> Value {
+    iterator_of(iterator).value()
+}
+
+fn iterator_of(value: Value) -> &'static ArrayIterator {
+    value
+        .as_object()
+        .and_then(|object| object.as_iterator())
+        .expect("compiled code steps only the iterators it made")
 }
 
 #[unsafe(no_mangle)]
@@ -285,8 +337,26 @@ pub unsafe extern "C" fn hypajs_call(
     text: *const u8,
     length: usize,
 ) -> Value {
+    unsafe { hypajs_call_method(callee, Value::UNDEFINED, arguments, count, text, length) }
+}
+
+/// Calls `callee` with `this` and `count` arguments, as `this.key(...)` does with the value of `this.key`. Throws an
+/// uncaught TypeError when `callee` is not a function; `text` names the callee in its message.
+///
+/// # Safety
+///
+/// `arguments` points to `count` initialised values, or `count` is 0. `text` points to `length` bytes of UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hypajs_call_method(
+    callee: Value,
+    this: Value,
+    arguments: *const Value,
+    count: usize,
+    text: *const u8,
+    length: usize,
+) -> Value {
     match callee.as_function() {
-        Some(function) => unsafe { function.call(arguments, count) },
+        Some(function) => unsafe { function.call_with_this(this, arguments, count) },
         None => {
             let text = unsafe { std::slice::from_raw_parts(text, length) };
             JsError::TypeError(format!(
