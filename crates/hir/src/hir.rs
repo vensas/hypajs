@@ -158,11 +158,35 @@ pub enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
-    /// Reads the property `key` of `object`; reading one of `undefined` or `null` throws a TypeError.
+    /// Reads the property `key` of `object` along its prototype chain; reading one of `undefined` or `null` throws
+    /// a TypeError.
     Get {
         object: Box<Expr>,
         key: Box<Expr>,
     },
+    /// Evaluates `object`, `key` and `value` in order and writes the property; writing one of `undefined` or `null`
+    /// throws a TypeError. The value of the expression is the stored value.
+    Set {
+        object: Box<Expr>,
+        key: Box<Expr>,
+        value: Box<Expr>,
+    },
+    /// Removes the own property `key` of `object`; the value is whether it is gone. Deleting one of `undefined` or
+    /// `null` throws a TypeError.
+    Delete {
+        object: Box<Expr>,
+        key: Box<Expr>,
+    },
+    /// `key in object`: whether `object` or its prototype chain has the property. An `object` that is no object
+    /// throws a TypeError.
+    Has {
+        key: Box<Expr>,
+        object: Box<Expr>,
+    },
+    /// A new object whose prototype is `Object.prototype`, with the properties of an object literal in order.
+    Object(Vec<Property>),
+    /// `Object.prototype`.
+    ObjectPrototype,
     /// `test ? consequent : alternate`; only the chosen branch is evaluated.
     Conditional {
         test: Box<Expr>,
@@ -187,6 +211,16 @@ pub enum Expr {
         arguments: Vec<Expr>,
         text: String,
     },
+}
+
+/// One entry of an object literal.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Property {
+    /// `key: value`, a shorthand `key` or a computed `[key]: value`: evaluates the key, then the value, and gives the
+    /// object the own property.
+    Init { key: Expr, value: Expr },
+    /// `__proto__: value`: an object or `null` becomes the prototype; any other value is ignored.
+    Proto(Expr),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

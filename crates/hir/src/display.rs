@@ -1,6 +1,8 @@
 use std::fmt::{self, Display, Formatter};
 
-use crate::hir::{BinaryOp, Expr, LogicalOp, Program, SlotId, SlotKind, Stmt, Tdz, UnaryOp};
+use crate::hir::{
+    BinaryOp, Expr, LogicalOp, Program, Property, SlotId, SlotKind, Stmt, Tdz, UnaryOp,
+};
 
 impl Display for Program {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -201,6 +203,34 @@ impl Display for ExprText<'_> {
             Expr::Get { object, key } => {
                 write!(f, "(get {} {})", program.expr(object), program.expr(key))
             }
+            Expr::Set { object, key, value } => write!(
+                f,
+                "(set {} {} {})",
+                program.expr(object),
+                program.expr(key),
+                program.expr(value)
+            ),
+            Expr::Delete { object, key } => {
+                write!(f, "(delete {} {})", program.expr(object), program.expr(key))
+            }
+            Expr::Has { key, object } => {
+                write!(f, "(in {} {})", program.expr(key), program.expr(object))
+            }
+            Expr::Object(properties) => {
+                f.write_str("(object")?;
+                for property in properties {
+                    match property {
+                        Property::Init { key, value } => {
+                            write!(f, " ({} {})", program.expr(key), program.expr(value))?;
+                        }
+                        Property::Proto(value) => {
+                            write!(f, " (__proto__ {})", program.expr(value))?
+                        }
+                    }
+                }
+                f.write_str(")")
+            }
+            Expr::ObjectPrototype => f.write_str("object-prototype"),
             Expr::Conditional {
                 test,
                 consequent,

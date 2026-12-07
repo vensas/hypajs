@@ -3,8 +3,8 @@ mod hir;
 mod lower;
 
 pub use hir::{
-    BinaryOp, Expr, Function, FunctionId, LogicalOp, Program, Slot, SlotId, SlotKind, Stmt,
-    TargetId, Tdz, UnaryOp,
+    BinaryOp, Expr, Function, FunctionId, LogicalOp, Program, Property, Slot, SlotId, SlotKind,
+    Stmt, TargetId, Tdz, UnaryOp,
 };
 pub use hypajs_parser::{Diagnostic, Position};
 
