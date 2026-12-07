@@ -211,6 +211,27 @@ pub enum Expr {
         arguments: Vec<Expr>,
         text: String,
     },
+    /// `object[key](arguments)`: evaluates the object and the key, reads the property, evaluates the arguments and
+    /// calls the property's value with the object as `this`. A value that is not a function throws a TypeError that
+    /// names it with `text`.
+    CallMethod {
+        object: Box<Expr>,
+        key: Box<Expr>,
+        arguments: Vec<Expr>,
+        text: String,
+    },
+    /// A new array whose prototype is `Array.prototype`, with one element per entry in order; `None` is a hole.
+    Array(Vec<Option<Expr>>),
+    /// The iterator a `for`-`of` loop takes from the value. A value that is not iterable throws a TypeError that
+    /// names it with `text`.
+    Iterate {
+        value: Box<Expr>,
+        text: String,
+    },
+    /// Moves the iterator to its next element; the value is whether there is one.
+    IteratorStep(Box<Expr>),
+    /// The element the iterator moved to last.
+    IteratorValue(Box<Expr>),
 }
 
 /// One entry of an object literal.
