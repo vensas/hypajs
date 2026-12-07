@@ -70,3 +70,8 @@
   instead of the global object for a plain call and keeps a primitive `this` unwrapped.
 - CI checks pull requests on Linux only and checks pushes to `main` and manual runs on Linux and macOS. Each
   check times out after 30 minutes.
+- Add `cargo test262`, which runs `test/language` of test262 at the commit in `tests/test262/revision` with hypajs
+  and compares the result with the pass list in `tests/test262/passing`. It prints the number of passed, failed and
+  skipped tests, fails when a listed test fails, lists unlisted passes, and rewrites the list with `--update`. Tests
+  whose flags or features are out of scope are skipped. `tests/test262/harness/assert.js` replaces test262's until
+  hypajs compiles it. CI runs it on Linux in its own job.
