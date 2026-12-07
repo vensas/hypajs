@@ -5,17 +5,17 @@ use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
     AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator,
     BindingIdentifier, BindingPattern, CallExpression, CatchClause, Expression, ForOfStatement,
-    ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, Function,
+    ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, Function, FunctionBody,
     IdentifierReference, LabelIdentifier, LogicalOperator, MemberExpression, NewExpression,
-    ObjectExpression, ObjectMethodKind, ObjectPropertyKind, Program, SimpleAssignmentTarget,
-    Statement, StaticMemberExpression, TemplateLiteral, UnaryExpression, UnaryOperator,
-    UpdateExpression, UpdateOperator, VariableDeclaration, VariableDeclarationKind,
+    ObjectExpression, ObjectMethodKind, ObjectMethodProperty, ObjectPropertyKind, Program,
+    SimpleAssignmentTarget, Statement, StaticMemberExpression, TemplateLiteral, UnaryExpression,
+    UnaryOperator, UpdateExpression, UpdateOperator, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 
 use crate::hir::{
-    self, BinaryOp, ErrorConstructor, Expr, FunctionId, LogicalOp, Property, Slot, SlotId,
-    SlotKind, Stmt, TargetId, Tdz, UnaryOp,
+    self, BinaryOp, ErrorConstructor, Expr, FunctionId, FunctionKind, LogicalOp, Property, Slot,
+    SlotId, SlotKind, Stmt, TargetId, Tdz, UnaryOp,
 };
 
 // Non-writable properties of the global object: a script cannot rebind them.
@@ -179,6 +179,7 @@ pub(crate) fn lower_program(program: &Program<'_>) -> Result<hir::Program, Vec<S
         functions: Vec::new(),
         function: None,
         outer: Vec::new(),
+        strict: program.source_type.is_strict() || program.has_use_strict_directive(),
     };
     lowerer.declare(&program.body);
     let body = lowerer.function_body(&program.body);
@@ -211,6 +212,9 @@ struct FunctionFrame {
     self_name: Option<(String, SlotId)>,
     /// The captured slots of enclosing functions and blocks that the function or a function inside it uses.
     captures: Vec<SlotId>,
+    kind: FunctionKind,
+    /// The slot that holds the function's `this` for the arrows inside it that use `this`.
+    this_slot: Option<SlotId>,
 }
 
 /// The state of an enclosing function, or of the program, while a function inside it is lowered.
@@ -218,6 +222,7 @@ struct Frame {
     scopes: Vec<Scope>,
     targets: Vec<Target>,
     function: Option<FunctionFrame>,
+    strict: bool,
 }
 
 /// What a name refers to where it is used.
@@ -234,9 +239,9 @@ enum Binding {
     Missing,
 }
 
-/// The body of a function: statements, or the expression of an arrow function.
+/// The body of a function: a block, or the expression of an arrow function.
 enum Body<'b, 'a> {
-    Statements(&'b [Statement<'a>]),
+    Block(&'b FunctionBody<'a>),
     Expression(&'b Expression<'a>),
 }
 
@@ -253,6 +258,8 @@ struct Lowerer<'s> {
     function: Option<FunctionFrame>,
     /// The enclosing functions, outermost (the program) first.
     outer: Vec<Frame>,
+    /// Whether the code being lowered is strict.
+    strict: bool,
 }
 
 impl Lowerer<'_> {
@@ -464,7 +471,7 @@ impl Lowerer<'_> {
                 && let Some(id) = &function.id
                 && let Some(&slot) = self.scopes[0].get(id.name.as_str())
             {
-                let value = self.function(function, &id.name, None);
+                let value = self.function(function, &id.name, None, FunctionKind::Normal);
                 body.push(Stmt::Expr(Expr::Store {
                     slot,
                     value: Box::new(value),
@@ -1078,6 +1085,7 @@ impl Lowerer<'_> {
             ),
             Expression::CallExpression(call) => self.call(call),
             Expression::NewExpression(new) => self.new_expression(new),
+            Expression::ThisExpression(_) => self.this(),
             Expression::ConditionalExpression(conditional) => Expr::Conditional {
                 test: Box::new(self.expression(&conditional.test)),
                 consequent: Box::new(self.expression(&conditional.consequent)),
@@ -1115,12 +1123,19 @@ impl Lowerer<'_> {
             let property = match property {
                 ObjectPropertyKind::ObjectProperty(property) => property,
                 ObjectPropertyKind::MethodProperty(method) => {
-                    let construct = match method.kind {
-                        ObjectMethodKind::Method => "a method in an object literal",
-                        ObjectMethodKind::Get => "a getter",
-                        ObjectMethodKind::Set => "a setter",
-                    };
-                    self.unsupported(method.span.start, construct);
+                    match method.kind {
+                        ObjectMethodKind::Method => {
+                            if let Some(property) = self.method(method) {
+                                properties.push(property);
+                            }
+                        }
+                        ObjectMethodKind::Get => {
+                            self.unsupported(method.span.start, "a getter");
+                        }
+                        ObjectMethodKind::Set => {
+                            self.unsupported(method.span.start, "a setter");
+                        }
+                    }
                     continue;
                 }
                 ObjectPropertyKind::SpreadProperty(spread) => {
@@ -1168,6 +1183,26 @@ impl Lowerer<'_> {
             properties.push(Property::Init { key, value });
         }
         Expr::Object(properties)
+    }
+
+    /// `key() {}` in an object literal: a method named after its key, or, for a computed key, named when the object
+    /// is made.
+    fn method(&mut self, method: &ObjectMethodProperty<'_>) -> Option<Property> {
+        if let Some(name) = method.key.literal_name() {
+            let key = Expr::String(name.as_js_str().encode_utf16().collect());
+            let value = match name.as_str() {
+                Some(name) => self.function(&method.value, name, None, FunctionKind::Method),
+                None => self.function(&method.value, "", None, FunctionKind::Method),
+            };
+            return Some(Property::Init { key, value });
+        }
+        let Some(key) = method.key.as_expression() else {
+            self.unsupported(method.key.span().start, "a private name");
+            return None;
+        };
+        let key = self.expression(key);
+        let value = self.function(&method.value, "", None, FunctionKind::Method);
+        Some(Property::NamedInit { key, value })
     }
 
     /// The elements of an array literal in source order; an elision is a hole.
@@ -1265,8 +1300,8 @@ impl Lowerer<'_> {
 
     fn function_expression(&mut self, function: &Function<'_>, inferred_name: &str) -> Expr {
         match &function.id {
-            Some(id) => self.function(function, &id.name, Some(id)),
-            None => self.function(function, inferred_name, None),
+            Some(id) => self.function(function, &id.name, Some(id), FunctionKind::Normal),
+            None => self.function(function, inferred_name, None, FunctionKind::Normal),
         }
     }
 
@@ -1275,6 +1310,7 @@ impl Lowerer<'_> {
         function: &Function<'_>,
         name: &str,
         self_name: Option<&BindingIdentifier<'_>>,
+        kind: FunctionKind,
     ) -> Expr {
         if function.generator {
             return self.unsupported(function.span.start, "a generator function");
@@ -1289,8 +1325,9 @@ impl Lowerer<'_> {
             name,
             self_name,
             &function.params,
-            Body::Statements(&body.statements),
+            Body::Block(body),
             function.span,
+            kind,
         )
     }
 
@@ -1299,17 +1336,25 @@ impl Lowerer<'_> {
             return self.unsupported(arrow.span.start, "an async function");
         }
         let body = match &arrow.body {
-            ArrowFunctionBody::FunctionBody(body) => Body::Statements(&body.statements),
+            ArrowFunctionBody::FunctionBody(body) => Body::Block(body),
             body => match body.as_expression() {
                 Some(expression) => Body::Expression(expression),
                 None => return self.unsupported(arrow.span.start, "this arrow function"),
             },
         };
-        self.lower_function(name, None, &arrow.params, body, arrow.span)
+        self.lower_function(
+            name,
+            None,
+            &arrow.params,
+            body,
+            arrow.span,
+            FunctionKind::Arrow,
+        )
     }
 
     /// Lowers a function in its own frame: its parameters, `var`s and top-level `let`s are the root scope. A name of
-    /// an enclosing function or block is captured; one of the program's root scope is shared.
+    /// an enclosing function or block is captured; one of the program's root scope is shared. The function is strict
+    /// when its enclosing code is or its body says `"use strict"`.
     fn lower_function(
         &mut self,
         name: &str,
@@ -1317,7 +1362,10 @@ impl Lowerer<'_> {
         params: &FormalParameters<'_>,
         body: Body<'_, '_>,
         span: Span,
+        kind: FunctionKind,
     ) -> Expr {
+        let strict =
+            self.strict || matches!(body, Body::Block(block) if block.has_use_strict_directive());
         self.outer.push(Frame {
             scopes: std::mem::replace(&mut self.scopes, vec![Scope::new()]),
             targets: std::mem::take(&mut self.targets),
@@ -1325,7 +1373,10 @@ impl Lowerer<'_> {
                 locals: Vec::new(),
                 self_name: None,
                 captures: Vec::new(),
+                kind,
+                this_slot: None,
             }),
+            strict: std::mem::replace(&mut self.strict, strict),
         });
         let self_slot = self_name.map(|id| {
             let slot = self.new_slot(SlotKind::Const, Some(id.name.to_string()));
@@ -1358,21 +1409,34 @@ impl Lowerer<'_> {
             self.unsupported(rest.span.start, "a rest parameter");
         }
         let body = match body {
-            Body::Statements(statements) => {
-                self.declare(statements);
-                self.function_body(statements)
+            Body::Block(block) => {
+                self.declare(&block.statements);
+                self.function_body(&block.statements)
             }
             Body::Expression(expression) => vec![Stmt::Return(self.expression(expression))],
         };
-        let body = self.with_cells(&self.scopes[0], body);
+        let mut body = self.with_cells(&self.scopes[0], body);
         let frame = self
             .outer
             .pop()
             .expect("the enclosing frame was pushed above");
         self.scopes = frame.scopes;
         self.targets = frame.targets;
+        self.strict = frame.strict;
         let function = std::mem::replace(&mut self.function, frame.function)
             .expect("the function frame was set above");
+        if let Some(slot) = function.this_slot {
+            body.splice(
+                0..0,
+                [
+                    Stmt::NewCell(slot),
+                    Stmt::Init {
+                        slot,
+                        value: Expr::This,
+                    },
+                ],
+            );
+        }
         let id =
             FunctionId(u32::try_from(self.functions.len()).expect("fewer than 2^32 functions"));
         self.functions.push(hir::Function {
@@ -1383,6 +1447,8 @@ impl Lowerer<'_> {
             captures: function.captures,
             body,
             source: self.source[span.start as usize..span.end as usize].to_owned(),
+            kind,
+            strict,
         });
         Expr::Function(id)
     }
@@ -1539,6 +1605,12 @@ impl Lowerer<'_> {
             return Expr::Has {
                 key: Box::new(self.expression(&binary.left)),
                 object: Box::new(self.expression(&binary.right)),
+            };
+        }
+        if binary.operator == BinaryOperator::Instanceof {
+            return Expr::InstanceOf {
+                value: Box::new(self.expression(&binary.left)),
+                target: Box::new(self.expression(&binary.right)),
             };
         }
         let (op, negate) = match binary.operator {
@@ -1785,23 +1857,64 @@ impl Lowerer<'_> {
         }
     }
 
-    /// `new` builds only the error constructors, which make the same object as a call does.
     fn new_expression(&mut self, new: &NewExpression<'_>) -> Expr {
-        let constructor = match new.callee.without_parentheses() {
-            Expression::Identifier(identifier)
-                if matches!(self.find(&identifier.name), Binding::Missing) =>
-            {
-                ErrorConstructor::from_name(&identifier.name)
-            }
-            _ => None,
-        };
-        let Some(constructor) = constructor else {
-            return self.unsupported(new.span.start, "`new`");
-        };
-        Expr::Call {
-            callee: Box::new(Expr::ErrorConstructor(constructor)),
+        Expr::New {
+            callee: Box::new(self.expression(&new.callee)),
             arguments: self.arguments(&new.arguments),
-            text: constructor.name().to_owned(),
+            text: self.callee_text(&new.callee),
+        }
+    }
+
+    /// `this` of a function that is no arrow is the `this` of its call, and at the top level the module's `this`. An
+    /// arrow uses the `this` of the innermost enclosing function that is no arrow: that function stores it in a slot
+    /// that the arrow, and every function between them, captures.
+    fn this(&mut self) -> Expr {
+        match &self.function {
+            None => return Expr::ModuleThis,
+            Some(function) if function.kind != FunctionKind::Arrow => return Expr::This,
+            Some(_) => {}
+        }
+        let depth = self
+            .outer
+            .iter()
+            .rposition(|frame| {
+                frame
+                    .function
+                    .as_ref()
+                    .is_none_or(|function| function.kind != FunctionKind::Arrow)
+            })
+            .expect("the program's frame is the outermost");
+        let Some(owner) = self.outer[depth].function.as_mut() else {
+            return Expr::ModuleThis;
+        };
+        let slot = match owner.this_slot {
+            Some(slot) => slot,
+            None => {
+                let slot = SlotId(u32::try_from(self.slots.len()).expect("fewer than 2^32 slots"));
+                self.slots.push(Slot {
+                    kind: SlotKind::Const,
+                    name: Some("this".to_owned()),
+                    shared: false,
+                    captured: true,
+                });
+                self.initialized.push(true);
+                owner.locals.push(slot);
+                owner.this_slot = Some(slot);
+                slot
+            }
+        };
+        let inner = self.outer[depth + 1..]
+            .iter_mut()
+            .filter_map(|frame| frame.function.as_mut())
+            .chain(self.function.as_mut());
+        for function in inner {
+            if !function.captures.contains(&slot) {
+                function.captures.push(slot);
+            }
+        }
+        Expr::Load {
+            slot,
+            tdz: Tdz::Never,
         }
     }
 
@@ -2093,7 +2206,8 @@ fn assignment_target_name(target: &AssignmentTarget<'_>) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Diagnostic, Expr, Stmt, lower};
+    use super::property_name;
+    use crate::{Diagnostic, Expr, FunctionId, FunctionKind, Property, SlotId, Stmt, Tdz, lower};
 
     fn body(source: &str) -> Vec<String> {
         let program = lower(source).unwrap_or_else(|errors| panic!("{source}: {errors:?}"));
@@ -2365,7 +2479,6 @@ mod tests {
             ("var o; o?.length;", "optional chaining"),
             ("1n;", "a BigInt literal"),
             ("/a/;", "a regular expression literal"),
-            ("({ f() {} });", "a method in an object literal"),
             ("({ get a() {} });", "a getter"),
             ("({ set a(v) {} });", "a setter"),
             ("var o; ({ ...o });", "a spread property"),
@@ -2385,10 +2498,6 @@ mod tests {
             ("var a; console.log(...a);", "a spread argument"),
             ("var a, b; [a] = b;", "destructuring"),
             ("let [a] = 1;", "destructuring"),
-            ("this;", "`this`"),
-            ("new Object();", "`new`"),
-            ("var E; new E();", "`new`"),
-            ("let TypeError; new TypeError();", "`new`"),
             ("try {} catch ([e]) {}", "destructuring"),
             ("import a from 'a';", "an `import` declaration"),
             ("export const b = 1;", "an `export` declaration"),
@@ -2469,14 +2578,14 @@ mod tests {
     }
 
     #[test]
-    fn error_constructors_are_globals_that_new_calls() {
+    fn error_constructors_are_globals_that_new_constructs() {
         assert_eq!(
             body("Error; new TypeError('m'); RangeError(1); new (ReferenceError)(); typeof Error;"),
             [
                 "expr Error",
-                "expr (call TypeError \"m\")",
+                "expr (new TypeError \"m\")",
                 "expr (call RangeError 1)",
-                "expr (call ReferenceError)",
+                "expr (new ReferenceError)",
                 "expr (typeof Error)"
             ]
         );
@@ -2507,7 +2616,7 @@ mod tests {
                 "cell $0:e",
                 "init $0:e caught",
                 "expr (function #0)",
-                "function #0",
+                "function #0 arrow",
                 "captures $0:e",
                 "body",
                 "return (load-checked $0:e)"
@@ -2873,7 +2982,7 @@ mod tests {
                 "let g = function () {};\nvar h;\nh = (() => 1);\nconst k = function named() { return named; };"
             ),
             "slots\n  $0 let g\n  $1 var h\n  $2 const k\n  $3 const named\nbody\n  init $0:g (function #0)\n  \
-             expr (store $1:h (function #1))\n  init $2:k (function #2)\nfunction #0 g\n  body\nfunction #1 h\n  \
+             expr (store $1:h (function #1))\n  init $2:k (function #2)\nfunction #0 g\n  body\nfunction #1 h arrow\n  \
              body\n    return 1\nfunction #2 named\n  self $3:named\n  body\n    return (load $3:named)\n"
         );
     }
@@ -2929,7 +3038,7 @@ mod tests {
     fn an_arrow_function_with_an_expression_body_returns_it() {
         assert_eq!(
             text("((x) => x * 2);"),
-            "slots\n  $0 param x\nbody\n  expr (function #0)\nfunction #0\n  params $0:x\n  body\n    \
+            "slots\n  $0 param x\nbody\n  expr (function #0)\nfunction #0 arrow\n  params $0:x\n  body\n    \
              return (mul (load $0:x) 2)\n"
         );
     }
@@ -2939,7 +3048,7 @@ mod tests {
         assert_eq!(
             text("(function (a) {\n  let b = 1;\n  let c = 2;\n  return () => a + b;\n});"),
             "slots\n  $0 param a captured\n  $1 let b captured\n  $2 let c\nbody\n  expr (function #1)\n\
-             function #0\n  captures $0:a $1:b\n  body\n    return (add (load $0:a) (load-checked $1:b))\n\
+             function #0 arrow\n  captures $0:a $1:b\n  body\n    return (add (load $0:a) (load-checked $1:b))\n\
              function #1\n  params $0:a\n  body\n    cell $1:b\n    init $1:b 1\n    init $2:c 2\n    \
              return (function #0)\n"
         );
@@ -2949,8 +3058,8 @@ mod tests {
     fn every_function_between_the_owner_and_the_use_captures_the_slot() {
         assert_eq!(
             text("(function () { var x; (() => () => { x = 1; }); });"),
-            "slots\n  $0 var x captured\nbody\n  expr (function #2)\nfunction #0\n  captures $0:x\n  body\n    \
-             expr (store $0:x 1)\nfunction #1\n  captures $0:x\n  body\n    return (function #0)\nfunction #2\n  \
+            "slots\n  $0 var x captured\nbody\n  expr (function #2)\nfunction #0 arrow\n  captures $0:x\n  body\n    \
+             expr (store $0:x 1)\nfunction #1 arrow\n  captures $0:x\n  body\n    return (function #0)\nfunction #2\n  \
              body\n    cell $0:x\n    expr (function #1)\n"
         );
     }
@@ -2960,7 +3069,7 @@ mod tests {
         assert_eq!(
             text("while (1) { let a; let b; (() => a); }"),
             "slots\n  $0 let a captured\n  $1 let b\nbody\n  loop #0 while 1\n    cell $0:a\n    \
-             init $0:a undefined\n    init $1:b undefined\n    expr (function #0)\nfunction #0\n  captures $0:a\n  \
+             init $0:a undefined\n    init $1:b undefined\n    expr (function #0)\nfunction #0 arrow\n  captures $0:a\n  \
              body\n    return (load-checked $0:a)\n"
         );
     }
@@ -2970,13 +3079,13 @@ mod tests {
         assert_eq!(
             text("for (let i = 0, j = 0; ; ) (() => i);"),
             "slots\n  $0 let i captured\n  $1 let j\nbody\n  block\n    cell $0:i\n    init $0:i 0\n    \
-             init $1:j 0\n    loop #0 fresh $0:i\n      expr (function #0)\nfunction #0\n  captures $0:i\n  body\n    \
+             init $1:j 0\n    loop #0 fresh $0:i\n      expr (function #0)\nfunction #0 arrow\n  captures $0:i\n  body\n    \
              return (load-checked $0:i)\n"
         );
         assert_eq!(
             text("for (var i = 0; ; ) (() => i);"),
             "slots\n  $0 var i shared\nbody\n  expr (store $0:i 0)\n  loop #0\n    expr (function #0)\n\
-             function #0\n  body\n    return (load $0:i)\n"
+             function #0 arrow\n  body\n    return (load $0:i)\n"
         );
     }
 
@@ -2989,7 +3098,7 @@ mod tests {
         );
         assert_eq!(
             text("(function h() { return () => h; });"),
-            "slots\n  $0 const h captured\nbody\n  expr (function #1)\nfunction #0\n  captures $0:h\n  body\n    \
+            "slots\n  $0 const h captured\nbody\n  expr (function #1)\nfunction #0 arrow\n  captures $0:h\n  body\n    \
              return (load-checked $0:h)\nfunction #1 h\n  self $0:h\n  body\n    return (function #0)\n"
         );
     }
@@ -3216,7 +3325,7 @@ mod tests {
             text("for (let x of x) (() => x);"),
             "slots\n  $0 let x captured\n  $1 temp\nbody\n  cell $0:x\n  expr (store $1 (iterate (load-tdz $0:x)))\n  \
              loop #0 while (iterator-step (load $1))\n    cell $0:x\n    init $0:x (iterator-value (load $1))\n    \
-             expr (function #0)\nfunction #0\n  captures $0:x\n  body\n    return (load-checked $0:x)\n"
+             expr (function #0)\nfunction #0 arrow\n  captures $0:x\n  body\n    return (load-checked $0:x)\n"
         );
     }
 
@@ -3245,5 +3354,111 @@ mod tests {
             body("var Object; Object.prototype;"),
             [r#"expr (get (load $0:Object) "prototype")"#]
         );
+    }
+
+    #[test]
+    fn this_is_the_call_s_this_in_a_function_and_the_module_s_at_top_level() {
+        assert_eq!(
+            text("this; (function () { return this; }); ({ m() { return this; } });"),
+            "slots\nbody\n  expr module-this\n  expr (function #0)\n  expr (object (\"m\" (function #1)))\n\
+             function #0\n  body\n    return this\nfunction #1 m method\n  body\n    return this\n"
+        );
+    }
+
+    #[test]
+    fn an_arrow_captures_the_this_of_its_innermost_enclosing_function() {
+        assert_eq!(
+            text("(function () { return () => () => this; }); (() => this);"),
+            "slots\n  $0 const this captured\nbody\n  expr (function #2)\n  expr (function #3)\n\
+             function #0 arrow\n  captures $0:this\n  body\n    return (load $0:this)\n\
+             function #1 arrow\n  captures $0:this\n  body\n    return (function #0)\n\
+             function #2\n  body\n    cell $0:this\n    init $0:this this\n    return (function #1)\n\
+             function #3 arrow\n  body\n    return module-this\n"
+        );
+    }
+
+    #[test]
+    fn a_function_is_strict_when_it_or_its_enclosing_code_says_use_strict() {
+        let strict = |source: &str| -> Vec<bool> {
+            lower(source)
+                .expect("lowers")
+                .functions
+                .iter()
+                .map(|function| function.strict)
+                .collect()
+        };
+
+        assert_eq!(strict("(function () {});"), [false]);
+        assert_eq!(strict("'use strict'; (function () {});"), [true]);
+        assert_eq!(
+            strict("(function () { 'use strict'; return function () {}; }); (() => 1);"),
+            [true, true, false]
+        );
+        assert_eq!(strict("1; 'use strict'; (function () {});"), [false]);
+    }
+
+    #[test]
+    fn methods_are_named_after_their_key_and_no_constructors() {
+        let program = lower("var k; ({ a() {}, 'b c'() {}, 1() {}, [k]() {} });").expect("lowers");
+
+        assert_eq!(
+            program.body[0].clone(),
+            Stmt::Expr(Expr::Object(vec![
+                Property::Init {
+                    key: property_name("a"),
+                    value: Expr::Function(FunctionId(0)),
+                },
+                Property::Init {
+                    key: property_name("b c"),
+                    value: Expr::Function(FunctionId(1)),
+                },
+                Property::Init {
+                    key: property_name("1"),
+                    value: Expr::Function(FunctionId(2)),
+                },
+                Property::NamedInit {
+                    key: Expr::Load {
+                        slot: SlotId(0),
+                        tdz: Tdz::Never,
+                    },
+                    value: Expr::Function(FunctionId(3)),
+                },
+            ]))
+        );
+        let names: Vec<&str> = program
+            .functions
+            .iter()
+            .map(|function| function.name.as_str())
+            .collect();
+        assert_eq!(names, ["a", "b c", "1", ""]);
+        assert!(program.functions.iter().all(
+            |function| function.kind == FunctionKind::Method && !function.kind.is_constructor()
+        ));
+    }
+
+    #[test]
+    fn new_constructs_any_callee_and_instanceof_has_its_own_expression() {
+        assert_eq!(
+            body("var F, o; new F(1); new o.m; new (() => 1)(); o instanceof F;"),
+            [
+                "expr (new (load $0:F) 1)",
+                "expr (new (get (load $1:o) \"m\"))",
+                "expr (new (function #0))",
+                "expr (instanceof (load $1:o) (load $0:F))",
+                "function #0 arrow",
+                "body",
+                "return 1"
+            ]
+        );
+        let texts: Vec<String> = lower("var F, o; new F(); new o.m(); new (() => 1)(); new 5;")
+            .expect("lowers")
+            .body
+            .into_iter()
+            .filter_map(|statement| match statement {
+                Stmt::Expr(Expr::New { text, .. }) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["F", "o.m", "(intermediate value)", "5"]);
     }
 }

@@ -32,11 +32,11 @@ function #1 makeCounter
     init $4:calls 0
     expr (sequence (store $5 (to-number (load $4:calls))) (store $4:calls (add (load $5) 1)) (load $5))
     return (function #0)
-function #2
+function #2 arrow
   captures $6:a $7:b
   body
     return (add (load $6:a) (load $7:b))
-function #3
+function #3 arrow
   params $7:b
   captures $6:a
   body
@@ -45,7 +45,7 @@ function #4 adder
   params $6:a
   body
     return (function #3)
-function #5
+function #5 arrow
   captures $8:i
   body
     return (load-checked $8:i)

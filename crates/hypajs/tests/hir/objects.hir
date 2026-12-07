@@ -16,6 +16,6 @@ body
   expr (delete (load $2:child) "b c")
   expr (console.log (in "greeting" (load $2:child)) (get (load $2:child) "greeting"))
   expr (set object-prototype "shared" true)
-function #0 f
+function #0 f arrow
   body
     return 1

@@ -1,0 +1,28 @@
+slots
+  $0 var Point
+  $1 const point
+  $2 const object
+  $3 param x
+  $4 const this captured
+body
+  expr (store $0:Point (function #1))
+  init $1:point (new (load $0:Point) 1)
+  init $2:object (object ("read" (function #2)))
+  expr (console.log (instanceof (load $1:point) (load $0:Point)) module-this (function #3))
+function #0 arrow
+  captures $4:this
+  body
+    return (get (load $4:this) "x")
+function #1 Point
+  params $3:x
+  body
+    cell $4:this
+    init $4:this this
+    expr (set this "x" (load $3:x))
+    return (function #0)
+function #2 read method strict
+  body
+    return this
+function #3 arrow
+  body
+    return module-this

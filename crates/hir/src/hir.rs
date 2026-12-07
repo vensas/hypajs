@@ -42,6 +42,26 @@ pub struct Function {
     pub body: Vec<Stmt>,
     /// The source text, which ToString of the function returns.
     pub source: String,
+    pub kind: FunctionKind,
+    /// Strict code keeps a `this` of `undefined` or `null`; sloppy code replaces it with the global object.
+    pub strict: bool,
+}
+
+/// What a function is, which decides where its `this` comes from and whether `new` can call it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionKind {
+    /// A function declaration or function expression: a constructor with its own `this`.
+    Normal,
+    /// An arrow function: it uses the `this` of the enclosing function or of the top level.
+    Arrow,
+    /// A method of an object literal: it has its own `this` and is no constructor.
+    Method,
+}
+
+impl FunctionKind {
+    pub fn is_constructor(self) -> bool {
+        self == FunctionKind::Normal
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -230,6 +250,24 @@ pub enum Expr {
         key: Box<Expr>,
         arguments: Vec<Expr>,
         text: String,
+    },
+    /// `new callee(arguments)`: evaluates the callee, then the arguments, and constructs. A callee that is no
+    /// constructor throws a TypeError that names it with `text`.
+    New {
+        callee: Box<Expr>,
+        arguments: Vec<Expr>,
+        text: String,
+    },
+    /// The `this` of the call of the function being run; only in a function that is no arrow. An arrow reads the
+    /// `this` of its enclosing function from a captured slot that the enclosing function initializes with `This`.
+    This,
+    /// The `this` of the program's top level, also in an arrow function outside every other function.
+    ModuleThis,
+    /// `value instanceof target`. A target that is not callable, or whose `prototype` is no object, throws a
+    /// TypeError.
+    InstanceOf {
+        value: Box<Expr>,
+        target: Box<Expr>,
     },
     /// A new array whose prototype is `Array.prototype`, with one element per entry in order; `None` is a hole.
     Array(Vec<Option<Expr>>),
