@@ -1,9 +1,10 @@
 use hypajs_runtime::{
-    JsString, TypeOf, Value, hypajs_add, hypajs_argument, hypajs_call, hypajs_console_log,
-    hypajs_div, hypajs_get_property, hypajs_greater_equal, hypajs_greater_than, hypajs_less_equal,
-    hypajs_less_than, hypajs_loose_equals, hypajs_mul, hypajs_neg, hypajs_new_function, hypajs_rem,
-    hypajs_strict_equals, hypajs_sub, hypajs_to_boolean, hypajs_to_number, hypajs_to_number_value,
-    hypajs_to_string, hypajs_typeof, hypajs_typeof_value,
+    JsString, TypeOf, Value, hypajs_add, hypajs_argument, hypajs_call, hypajs_capture,
+    hypajs_console_log, hypajs_div, hypajs_get_property, hypajs_greater_equal, hypajs_greater_than,
+    hypajs_less_equal, hypajs_less_than, hypajs_loose_equals, hypajs_mul, hypajs_neg,
+    hypajs_new_cell, hypajs_new_function, hypajs_rem, hypajs_strict_equals, hypajs_sub,
+    hypajs_to_boolean, hypajs_to_number, hypajs_to_number_value, hypajs_to_string, hypajs_typeof,
+    hypajs_typeof_value,
 };
 
 type Unary<Output> = extern "C" fn(Value) -> Output;
@@ -161,13 +162,18 @@ unsafe extern "C" fn second_argument(
 
 #[test]
 fn a_function_made_through_the_c_abi_is_called_with_its_arguments() {
-    let new_function: extern "C" fn(_, Value, usize, Value) -> Value = hypajs_new_function;
-    let function = new_function(
-        second_argument,
-        string("f"),
-        2,
-        string("function f(a, b) {}"),
-    );
+    let new_function: unsafe extern "C" fn(_, Value, usize, Value, _, usize) -> Value =
+        hypajs_new_function;
+    let function = unsafe {
+        new_function(
+            second_argument,
+            string("f"),
+            2,
+            string("function f(a, b) {}"),
+            std::ptr::null(),
+            0,
+        )
+    };
     let arguments = [int(1), int(2), int(3)];
     let text = "f";
 
@@ -185,6 +191,32 @@ fn a_function_made_through_the_c_abi_is_called_with_its_arguments() {
     assert_eq!(call(1), Value::UNDEFINED);
     assert_text(hypajs_typeof_value(function), "function");
     assert_eq!(get_length(function), int(2));
+}
+
+unsafe extern "C" fn read_first_capture(callee: Value, _: *const Value, _: usize) -> Value {
+    unsafe { *hypajs_capture(callee, 0) }
+}
+
+#[test]
+fn a_closure_reads_and_writes_the_cell_it_was_made_with() {
+    let cell = hypajs_new_cell(int(1));
+    let cells = [cell];
+    let closure = unsafe {
+        hypajs_new_function(
+            read_first_capture,
+            string(""),
+            0,
+            string("() => x"),
+            cells.as_ptr(),
+            1,
+        )
+    };
+    let text = "f";
+    let call = || unsafe { hypajs_call(closure, std::ptr::null(), 0, text.as_ptr(), text.len()) };
+
+    assert_eq!(call(), int(1));
+    unsafe { *cell = int(2) };
+    assert_eq!(call(), int(2));
 }
 
 fn get_length(value: Value) -> Value {

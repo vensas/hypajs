@@ -124,15 +124,22 @@ statement of their program or function body, so they can be called before their 
 `shared` is a program variable that a function uses. A function can't know whether a shared `let` or `const` is
 initialized yet, so it checks when it runs: `load-checked` and `store-checked`.
 
+A slot marked `captured` is a variable of a function or block that a function inside it uses; every other slot stays
+in its frame. A captured variable lives in a heap cell. `cell $n` gives it a new cell at the start of its block or
+function, so each entry into a block, and each loop iteration, has its own variable. A function lists the captured
+slots it needs under `captures`, and each new function object holds their cells. A `for` loop whose header declares a
+captured `let` or `const` prints `fresh $n`: before the first test and before each update the variable moves to a new
+cell holding its current value, so closures made in one iteration keep that iteration's variable. A `var` is one
+variable for the whole function or program.
+
 The HIR covers number, boolean, string, `null` and `undefined` literals, template literals without a tag, `var`, `let`
 and `const` with block scoping, `if`/`else`, `while`, `do`-`while`, `for`, `break` and `continue` with and without
 labels, labeled statements, block statements, the conditional operator, `&&`, `||`, `??`, `=`, `+=`, `-=`, `*=`, `/=`,
 `%=`, `++`, `--`, the unary operators `-`, `+`, `!`, `typeof` and `void`, the operators `+ - * / %`,
 `== != === !== < <= > >=`, the comma operator, reading `.length`, `.name` and `[key]`, function declarations, function
 expressions, arrow functions, `return`, calls to functions and calls to `console.log`. A call with fewer arguments
-than parameters passes `undefined` for the rest; extra arguments are evaluated and ignored. A function can use its own parameters and variables
-and the variables of the program's top level; using a variable of an enclosing function or block is an error until
-closures exist. Function declarations inside a block, method calls, `this`, `arguments`, default and rest parameters,
+than parameters passes `undefined` for the rest; extra arguments are evaluated and ignored. A function can use the
+variables of every enclosing function and block, and of the program's top level. Function declarations inside a block, method calls, `this`, `arguments`, default and rest parameters,
 generators and async functions are errors. A string's `length` and indices count UTF-16 code units, and a function's
 `length` and `name` are its parameter count and name; every other property of a string, number, boolean or function
 reads as `undefined`, and other property names after `.` are errors. Assigning to a `const`, declaring a `let` or

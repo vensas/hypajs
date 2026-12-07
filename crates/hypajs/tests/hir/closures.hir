@@ -1,0 +1,51 @@
+slots
+  $0 var makeCounter
+  $1 var adder
+  $2 param step captured
+  $3 let count captured
+  $4 let calls
+  $5 temp
+  $6 param a captured
+  $7 param b captured
+  $8 let i captured
+  $9 temp
+  $10 let unused
+body
+  expr (store $0:makeCounter (function #1))
+  expr (store $1:adder (function #4))
+  block
+    cell $8:i
+    init $8:i 0
+    loop #0 while (lt (load $8:i) 2) update (sequence (store $9 (to-number (load $8:i))) (store $8:i (add (load $9) 1)) (load $9)) fresh $8:i
+      init $10:unused (load $8:i)
+      expr (function #5)
+function #0
+  captures $3:count $2:step
+  body
+    expr (store-checked $3:count (add (load-checked $3:count) (load $2:step)))
+    return (load-checked $3:count)
+function #1 makeCounter
+  params $2:step
+  body
+    cell $3:count
+    init $3:count 0
+    init $4:calls 0
+    expr (sequence (store $5 (to-number (load $4:calls))) (store $4:calls (add (load $5) 1)) (load $5))
+    return (function #0)
+function #2
+  captures $6:a $7:b
+  body
+    return (add (load $6:a) (load $7:b))
+function #3
+  params $7:b
+  captures $6:a
+  body
+    return (function #2)
+function #4 adder
+  params $6:a
+  body
+    return (function #3)
+function #5
+  captures $8:i
+  body
+    return (load-checked $8:i)

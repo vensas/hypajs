@@ -1,5 +1,8 @@
 //! Translates HIR to textual LLVM IR. Every JavaScript value is an `i64` holding the bits of a runtime `Value`, and
 //! every operation is a call into the runtime.
+//!
+//! A slot is an `i64` in the frame, a global when it is shared, or, when it is captured, a pointer in the frame to the
+//! runtime cell that holds its value.
 
 use std::collections::HashMap;
 use std::fmt::{self, Write};
@@ -44,13 +47,16 @@ declare zeroext i1 @hypajs_greater_than(i64, i64)
 declare zeroext i1 @hypajs_greater_equal(i64, i64)
 declare void @hypajs_console_log(ptr, i64)
 declare void @hypajs_throw_tdz(ptr, i64) noreturn
-declare i64 @hypajs_new_function(ptr, i64, i64, i64)
+declare i64 @hypajs_new_function(ptr, i64, i64, i64, ptr, i64)
+declare ptr @hypajs_new_cell(i64)
+declare ptr @hypajs_capture(i64, i64)
 declare i64 @hypajs_call(i64, ptr, i64, ptr, i64)
 declare i64 @hypajs_argument(ptr, i64, i64)
 ";
 
 /// Returns an LLVM module whose `main` function runs the program and returns 0. Each HIR function becomes an
-/// internal function `@function.<n>` that takes the function object, a pointer to the arguments and their count.
+/// internal function `@function.<n>` that takes the function object, a pointer to the arguments and their count. A
+/// function reads the cells of its captured slots from the function object.
 pub fn emit_ir(program: &Program) -> Result<String, CodegenError> {
     let mut owned = vec![false; program.slots.len()];
     for function in &program.functions {
@@ -80,7 +86,13 @@ pub fn emit_ir(program: &Program) -> Result<String, CodegenError> {
     let mut definitions = String::new();
     for (index, function) in program.functions.iter().enumerate() {
         let globals = std::mem::take(&mut main.globals);
-        let mut emitter = Emitter::new(program, &function.locals, globals, main.next_global);
+        let slots: Vec<SlotId> = function
+            .locals
+            .iter()
+            .chain(&function.captures)
+            .copied()
+            .collect();
+        let mut emitter = Emitter::new(program, &slots, globals, main.next_global);
         emitter.prologue(function);
         emitter.statements(&function.body)?;
         definitions.push_str(&emitter.finish_function(FunctionId(index as u32)));
@@ -130,8 +142,12 @@ impl<'a> Emitter<'a> {
         let undefined = Value::UNDEFINED.to_bits() as i64;
         for slot in slots {
             let index = slot.0;
-            let _ = writeln!(entry, "  %slot.{index} = alloca i64");
-            let _ = writeln!(entry, "  store i64 {undefined}, ptr %slot.{index}");
+            if program.slot(*slot).captured {
+                let _ = writeln!(entry, "  %slot.{index} = alloca ptr");
+            } else {
+                let _ = writeln!(entry, "  %slot.{index} = alloca i64");
+                let _ = writeln!(entry, "  store i64 {undefined}, ptr %slot.{index}");
+            }
         }
         Emitter {
             program,
@@ -155,8 +171,29 @@ impl<'a> Emitter<'a> {
         )
     }
 
-    /// Stores the arguments in the parameter slots and the function object in the slot of its own name.
+    /// Takes the cells of the captured slots from the function object, gives captured parameters and the slot of the
+    /// function's own name their cells, and stores the arguments in the parameter slots and the function object in
+    /// the slot of its own name.
     fn prologue(&mut self, function: &Function) {
+        for (index, slot) in function.captures.iter().enumerate() {
+            let cell = self.register();
+            self.line(format_args!(
+                "{cell} = call ptr @hypajs_capture(i64 %callee, i64 {index})"
+            ));
+            self.line(format_args!("store ptr {cell}, ptr %slot.{}", slot.0));
+        }
+        let mut own: Vec<SlotId> = function
+            .params
+            .iter()
+            .copied()
+            .chain(function.self_slot)
+            .filter(|slot| self.program.slot(*slot).captured)
+            .collect();
+        own.sort();
+        own.dedup();
+        for slot in own {
+            self.new_cell(slot, Value::UNDEFINED);
+        }
         for (index, param) in function.params.iter().enumerate() {
             let value = self.register();
             self.line(format_args!(
@@ -235,6 +272,13 @@ impl<'a> Emitter<'a> {
             Stmt::Expr(expression) => {
                 self.expression(expression)?;
             }
+            Stmt::NewCell(slot) => {
+                let initial = match self.program.slot(*slot).kind {
+                    SlotKind::Let | SlotKind::Const => Value::UNINITIALIZED,
+                    _ => Value::UNDEFINED,
+                };
+                self.new_cell(*slot, initial);
+            }
             Stmt::Block { target, body } => {
                 let Some(target) = target else {
                     return self.statements(body);
@@ -262,7 +306,15 @@ impl<'a> Emitter<'a> {
                 update,
                 body,
                 test_first,
-            } => self.loop_statement(*target, test.as_ref(), update.as_ref(), body, *test_first)?,
+                fresh,
+            } => self.loop_statement(
+                *target,
+                test.as_ref(),
+                update.as_ref(),
+                body,
+                *test_first,
+                fresh,
+            )?,
             Stmt::Break(target) => {
                 let to = self.jump_target(*target)?.break_block.clone();
                 self.jump(&to);
@@ -322,7 +374,8 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// `continue` jumps to the `loop.continue` block, which runs the update and then the test.
+    /// `continue` jumps to the `loop.continue` block, which runs the update and then the test. The `fresh` slots move
+    /// to new cells before the loop and in `loop.continue` before the update.
     fn loop_statement(
         &mut self,
         target: TargetId,
@@ -330,6 +383,7 @@ impl<'a> Emitter<'a> {
         update: Option<&Expr>,
         body: &[Stmt],
         test_first: bool,
+        fresh: &[SlotId],
     ) -> Result<(), CodegenError> {
         let head = self.block_name("loop.head");
         let body_block = self.block_name("loop.body");
@@ -342,6 +396,7 @@ impl<'a> Emitter<'a> {
                 continue_block: Some(next.clone()),
             },
         );
+        self.copy_to_new_cells(fresh);
         self.branch(if test_first { &head } else { &body_block });
         self.start_block(&head);
         match test {
@@ -355,6 +410,7 @@ impl<'a> Emitter<'a> {
         self.statements(body)?;
         self.branch(&next);
         self.start_block(&next);
+        self.copy_to_new_cells(fresh);
         if let Some(update) = update {
             self.expression(update)?;
         }
@@ -433,15 +489,35 @@ impl<'a> Emitter<'a> {
         })
     }
 
+    /// A new function object holds the cell of each slot it captures, which this frame owns or captured itself.
     fn function_value(&mut self, id: FunctionId) -> String {
         let function = self.program.function(id);
         let name: Vec<u16> = function.name.encode_utf16().collect();
         let source: Vec<u16> = function.source.encode_utf16().collect();
         let name = self.string(&name);
         let source = self.string(&source);
+        let count = function.captures.len();
+        let cells = if count == 0 {
+            "null".to_owned()
+        } else {
+            let array = format!("%cells{}", self.next_register);
+            self.next_register += 1;
+            let _ = writeln!(self.entry, "  {array} = alloca [{count} x ptr]");
+            for (index, slot) in function.captures.iter().enumerate() {
+                let cell = self.register();
+                self.line(format_args!("{cell} = load ptr, ptr %slot.{}", slot.0));
+                let element = self.register();
+                self.line(format_args!(
+                    "{element} = getelementptr inbounds [{count} x ptr], ptr {array}, i64 0, i64 {index}"
+                ));
+                self.line(format_args!("store ptr {cell}, ptr {element}"));
+            }
+            array
+        };
         let register = self.register();
         self.line(format_args!(
-            "{register} = call i64 @hypajs_new_function(ptr @function.{}, i64 {name}, i64 {}, i64 {source})",
+            "{register} = call i64 @hypajs_new_function(ptr @function.{}, i64 {name}, i64 {}, i64 {source}, \
+             ptr {cells}, i64 {count})",
             id.0,
             function.params.len()
         ));
@@ -569,19 +645,46 @@ impl<'a> Emitter<'a> {
         register
     }
 
-    /// A shared slot is a global; any other slot is in the frame.
-    fn slot_pointer(&self, slot: SlotId) -> String {
-        let sigil = if self.program.slot(slot).shared {
-            '@'
+    /// A shared slot is a global and a captured slot is a cell that the frame points to; any other slot is in the
+    /// frame.
+    fn slot_pointer(&mut self, slot: SlotId) -> String {
+        let info = self.program.slot(slot);
+        if info.shared {
+            format!("@slot.{}", slot.0)
+        } else if info.captured {
+            let cell = self.register();
+            self.line(format_args!("{cell} = load ptr, ptr %slot.{}", slot.0));
+            cell
         } else {
-            '%'
-        };
-        format!("{sigil}slot.{}", slot.0)
+            format!("%slot.{}", slot.0)
+        }
+    }
+
+    /// Points the frame slot of a captured slot at a new cell holding `initial`.
+    fn new_cell(&mut self, slot: SlotId, initial: Value) {
+        let cell = self.register();
+        self.line(format_args!(
+            "{cell} = call ptr @hypajs_new_cell(i64 {})",
+            constant(initial.to_bits())
+        ));
+        self.line(format_args!("store ptr {cell}, ptr %slot.{}", slot.0));
+    }
+
+    /// Moves each slot to a new cell that holds its current value; closures made before keep the old cell.
+    fn copy_to_new_cells(&mut self, slots: &[SlotId]) {
+        for &slot in slots {
+            let value = self.load(slot);
+            let cell = self.register();
+            self.line(format_args!(
+                "{cell} = call ptr @hypajs_new_cell(i64 {value})"
+            ));
+            self.line(format_args!("store ptr {cell}, ptr %slot.{}", slot.0));
+        }
     }
 
     fn load(&mut self, slot: SlotId) -> String {
-        let register = self.register();
         let pointer = self.slot_pointer(slot);
+        let register = self.register();
         self.line(format_args!("{register} = load i64, ptr {pointer}"));
         register
     }
@@ -1164,7 +1267,8 @@ mod tests {
         assert!(ir.contains("[8 x i8] c\"(a) => a\""), "{ir}");
         assert!(
             ir.contains(
-                "%r4 = call i64 @hypajs_new_function(ptr @function.0, i64 %r1, i64 1, i64 %r3)"
+                "%r4 = call i64 @hypajs_new_function(ptr @function.0, i64 %r1, i64 1, i64 %r3, \
+                 ptr null, i64 0)"
             ),
             "{ir}"
         );
@@ -1248,6 +1352,85 @@ mod tests {
         assert!(
             function_ir(&ir, 0)
                 .contains("store i64 %callee, ptr %slot.0\n  %r0 = load i64, ptr %slot.0"),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_captured_slot_lives_in_a_cell_and_an_uncaptured_one_in_the_frame() {
+        let ir = ir("function f() { let a = 1; let b = 2; return () => a; }");
+        let outer = function_ir(&ir, 1);
+
+        assert!(
+            outer.contains(&format!(
+                "entry:\n  %slot.1 = alloca ptr\n  %slot.2 = alloca i64\n  store i64 {}, ptr %slot.2\n",
+                Value::UNDEFINED.to_bits() as i64
+            )),
+            "{ir}"
+        );
+        assert!(
+            outer.contains(&format!(
+                "%r0 = call ptr @hypajs_new_cell(i64 {})\n  store ptr %r0, ptr %slot.1\n  \
+                 %r1 = load ptr, ptr %slot.1\n  store i64 {}, ptr %r1\n  store i64 {}, ptr %slot.2\n",
+                Value::UNINITIALIZED.to_bits() as i64,
+                Value::from_i32(1).to_bits() as i64,
+                Value::from_i32(2).to_bits() as i64,
+            )),
+            "{ir}"
+        );
+        assert_eq!(outer.matches("@hypajs_new_cell").count(), 1, "{ir}");
+        assert!(
+            outer.contains(
+                "%r7 = load ptr, ptr %slot.1\n  \
+                 %r8 = getelementptr inbounds [1 x ptr], ptr %cells6, i64 0, i64 0\n  store ptr %r7, ptr %r8\n  \
+                 %r9 = call i64 @hypajs_new_function(ptr @function.0, i64 %r3, i64 0, i64 %r5, ptr %cells6, i64 1)\n"
+            ),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_closure_takes_its_cells_from_the_function_object() {
+        let ir = ir("function f(p) { return () => p; }");
+        let inner = function_ir(&ir, 0);
+        let outer = function_ir(&ir, 1);
+
+        assert!(
+            inner.contains(
+                "%r0 = call ptr @hypajs_capture(i64 %callee, i64 0)\n  store ptr %r0, ptr %slot.1\n  \
+                 %r1 = load ptr, ptr %slot.1\n  %r2 = load i64, ptr %r1\n  ret i64 %r2\n"
+            ),
+            "{ir}"
+        );
+        assert!(
+            outer.contains(&format!(
+                "%r0 = call ptr @hypajs_new_cell(i64 {})\n  store ptr %r0, ptr %slot.1\n  \
+                 %r1 = call i64 @hypajs_argument(ptr %arguments, i64 %count, i64 0)\n  \
+                 %r2 = load ptr, ptr %slot.1\n  store i64 %r1, ptr %r2\n",
+                Value::UNDEFINED.to_bits() as i64
+            )),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_for_loop_moves_its_captured_header_variable_to_a_new_cell_per_iteration() {
+        let ir = ir("for (let i = 0; ; i = 1) (() => i);");
+
+        assert!(
+            ir.contains(
+                "%r2 = load ptr, ptr %slot.0\n  %r3 = load i64, ptr %r2\n  \
+                 %r4 = call ptr @hypajs_new_cell(i64 %r3)\n  store ptr %r4, ptr %slot.0\n  \
+                 br label %loop.head.0\n"
+            ),
+            "{ir}"
+        );
+        assert!(
+            ir.contains(
+                "loop.continue.2:\n  %r13 = load ptr, ptr %slot.0\n  %r14 = load i64, ptr %r13\n  \
+                 %r15 = call ptr @hypajs_new_cell(i64 %r14)\n  store ptr %r15, ptr %slot.0\n  \
+                 %r16 = load ptr, ptr %slot.0\n"
+            ),
             "{ir}"
         );
     }

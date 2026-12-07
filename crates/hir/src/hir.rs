@@ -24,8 +24,8 @@ impl FunctionId {
     }
 }
 
-/// A function declaration, function expression or arrow function. Its slots belong to its own frame; it reads and
-/// writes no slot of another function, only its own and shared program slots.
+/// A function declaration, function expression or arrow function. Its slots belong to its own frame. It also reads
+/// and writes shared program slots and, through their cells, the captured slots of enclosing functions and blocks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
     /// Empty for an anonymous function.
@@ -36,6 +36,9 @@ pub struct Function {
     pub self_slot: Option<SlotId>,
     /// Every slot of the function's frame, parameters and `self_slot` included.
     pub locals: Vec<SlotId>,
+    /// The captured slots of enclosing functions and blocks that the function or a function inside it uses. A new
+    /// function object holds the cell of each, in this order.
+    pub captures: Vec<SlotId>,
     pub body: Vec<Stmt>,
     /// The source text, which ToString of the function returns.
     pub source: String,
@@ -56,6 +59,9 @@ pub struct Slot {
     pub name: Option<String>,
     /// A slot of the program that a function uses. It outlives the frame of `main`.
     pub shared: bool,
+    /// A slot of a function or block that a function inside it uses. It lives in a heap cell, which the frame and
+    /// every function object that captures it point to; any other slot stays in the frame.
+    pub captured: bool,
 }
 
 /// `var` slots start as `undefined`; `let` and `const` slots start uninitialized until their `init` statement runs.
@@ -75,7 +81,8 @@ pub enum Tdz {
     Never,
     /// The access is before the `init` statement.
     Always,
-    /// A function accesses a shared slot: whether the `init` statement ran is known only when the access runs.
+    /// A function accesses a shared or captured slot: whether the `init` statement ran is known only when the access
+    /// runs.
     Check,
 }
 
@@ -90,6 +97,10 @@ pub enum Stmt {
         value: Expr,
     },
     Expr(Expr),
+    /// Gives a captured slot a new cell at the start of its scope, so each entry into the scope has its own variable.
+    /// The cell holds `undefined` for a `var` and the uninitialized marker for a `let` or `const`. A captured parameter
+    /// or function name gets its cell when the function starts.
+    NewCell(SlotId),
     /// `break` to `target` leaves the block.
     Block {
         target: Option<TargetId>,
@@ -102,12 +113,15 @@ pub enum Stmt {
     },
     /// Runs `body` while `test` holds (forever without a test), and `update` after each run of the body. With
     /// `test_first` false the body runs once before the first test. `continue` to `target` jumps to the update.
+    /// Each slot in `fresh`, a captured `let` or `const` of a `for` header, moves to a new cell holding its current
+    /// value before the first test and before each update, so each iteration has its own variable.
     Loop {
         target: TargetId,
         test: Option<Expr>,
         update: Option<Expr>,
         body: Vec<Stmt>,
         test_first: bool,
+        fresh: Vec<SlotId>,
     },
     Break(TargetId),
     Continue(TargetId),

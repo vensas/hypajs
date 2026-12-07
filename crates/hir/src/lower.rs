@@ -61,6 +61,8 @@ struct FunctionFrame {
     locals: Vec<SlotId>,
     /// The name of a named function expression and its slot.
     self_name: Option<(String, SlotId)>,
+    /// The captured slots of enclosing functions and blocks that the function or a function inside it uses.
+    captures: Vec<SlotId>,
 }
 
 /// The state of an enclosing function, or of the program, while a function inside it is lowered.
@@ -76,8 +78,11 @@ enum Binding {
     Local(SlotId),
     /// A slot of the program's scope, used from a function.
     Shared(SlotId),
-    /// A variable of an enclosing function or block.
-    Captured,
+    /// A slot of an enclosing function or block; `depth` indexes the frame in `outer` that owns it.
+    Captured {
+        slot: SlotId,
+        depth: usize,
+    },
     Missing,
 }
 
@@ -204,24 +209,63 @@ impl Lowerer<'_> {
                     return if depth == 0 && index == 0 {
                         Binding::Shared(slot)
                     } else {
-                        Binding::Captured
+                        Binding::Captured { slot, depth }
                     };
                 }
             }
-            if self_slot(frame.function.as_ref(), name).is_some() {
-                return Binding::Captured;
+            if let Some(slot) = self_slot(frame.function.as_ref(), name) {
+                return Binding::Captured { slot, depth };
             }
         }
         Binding::Missing
     }
 
-    /// Finds the binding of a name that is read or written, and marks a program slot that a function uses as shared.
+    /// Finds the binding of a name that is read or written. A program slot that a function uses becomes shared; a
+    /// slot of an enclosing function or block becomes captured, and every function between its owner and the use
+    /// captures it, so that each can pass the slot's cell on to the function inside it.
     fn resolve(&mut self, name: &str) -> Binding {
         let binding = self.find(name);
-        if let Binding::Shared(slot) = binding {
-            self.slots[slot.index()].shared = true;
+        match binding {
+            Binding::Shared(slot) => self.slots[slot.index()].shared = true,
+            Binding::Captured { slot, depth } => {
+                self.slots[slot.index()].captured = true;
+                let inner = self.outer[depth + 1..]
+                    .iter_mut()
+                    .filter_map(|frame| frame.function.as_mut())
+                    .chain(self.function.as_mut());
+                for function in inner {
+                    if !function.captures.contains(&slot) {
+                        function.captures.push(slot);
+                    }
+                }
+            }
+            Binding::Local(_) | Binding::Missing => {}
         }
         binding
+    }
+
+    /// The captured slots of a scope that is being left, in declaration order, without parameters, which get their
+    /// cells when the function starts.
+    fn captured_slots(&self, scope: &Scope) -> Vec<SlotId> {
+        let mut slots: Vec<SlotId> = scope
+            .values()
+            .copied()
+            .filter(|slot| {
+                let slot = &self.slots[slot.index()];
+                slot.captured && slot.kind != SlotKind::Param
+            })
+            .collect();
+        slots.sort();
+        slots
+    }
+
+    /// Prepends a `cell` statement for each captured slot of `scope` to `body`.
+    fn with_cells(&self, scope: &Scope, body: Vec<Stmt>) -> Vec<Stmt> {
+        self.captured_slots(scope)
+            .into_iter()
+            .map(Stmt::NewCell)
+            .chain(body)
+            .collect()
     }
 
     fn new_slot(&mut self, kind: SlotKind, name: Option<String>) -> SlotId {
@@ -230,6 +274,7 @@ impl Lowerer<'_> {
             kind,
             name,
             shared: false,
+            captured: false,
         });
         self.initialized.push(false);
         if let Some(function) = &mut self.function {
@@ -299,8 +344,11 @@ impl Lowerer<'_> {
         let nested: Vec<&Statement<'_>> = statements.iter().collect();
         self.enter_scope(&declarations, &nested);
         let body = self.statements(statements);
-        self.scopes.pop();
-        body
+        let scope = self
+            .scopes
+            .pop()
+            .expect("the block's scope was entered above");
+        self.with_cells(&scope, body)
     }
 
     /// Lowers the body of an `if`, a loop or a labeled statement; a block statement there lowers to its statements.
@@ -511,6 +559,7 @@ impl Lowerer<'_> {
                     update: None,
                     body: inner,
                     test_first: true,
+                    fresh: Vec::new(),
                 });
             }
             Statement::DoWhileStatement(statement) => {
@@ -524,6 +573,7 @@ impl Lowerer<'_> {
                     update: None,
                     body: inner,
                     test_first: false,
+                    fresh: Vec::new(),
                 });
             }
             Statement::ForStatement(statement) => self.for_statement(statement, labels, body),
@@ -531,7 +581,8 @@ impl Lowerer<'_> {
         }
     }
 
-    /// A `for` whose header declares `let` or `const` lowers to a block with the declaration and the loop.
+    /// A `for` whose header declares `let` or `const` lowers to a block with the declaration and the loop. The loop
+    /// gives each iteration fresh copies of the header's captured variables.
     fn for_statement(
         &mut self,
         statement: &ForStatement<'_>,
@@ -569,18 +620,26 @@ impl Lowerer<'_> {
             .map(|update| self.expression(update));
         let inner = self.substatement(&statement.body);
         self.targets.pop();
+        let fresh = match lexical {
+            Some(_) => self.captured_slots(self.scopes.last().expect("the header's scope")),
+            None => Vec::new(),
+        };
         header.push(Stmt::Loop {
             target,
             test,
             update,
             body: inner,
             test_first: true,
+            fresh,
         });
         if lexical.is_some() {
-            self.scopes.pop();
+            let scope = self
+                .scopes
+                .pop()
+                .expect("the header's scope was entered above");
             body.push(Stmt::Block {
                 target: None,
-                body: header,
+                body: self.with_cells(&scope, header),
             });
         } else {
             body.extend(header);
@@ -746,8 +805,8 @@ impl Lowerer<'_> {
         self.lower_function(name, None, &arrow.params, body, arrow.span)
     }
 
-    /// Lowers a function in its own frame: its parameters, `var`s and top-level `let`s are the root scope, and only
-    /// the program's root scope stays visible.
+    /// Lowers a function in its own frame: its parameters, `var`s and top-level `let`s are the root scope. A name of
+    /// an enclosing function or block is captured; one of the program's root scope is shared.
     fn lower_function(
         &mut self,
         name: &str,
@@ -762,6 +821,7 @@ impl Lowerer<'_> {
             function: self.function.replace(FunctionFrame {
                 locals: Vec::new(),
                 self_name: None,
+                captures: Vec::new(),
             }),
         });
         let self_slot = self_name.map(|id| {
@@ -801,6 +861,7 @@ impl Lowerer<'_> {
             }
             Body::Expression(expression) => vec![Stmt::Return(self.expression(expression))],
         };
+        let body = self.with_cells(&self.scopes[0], body);
         let frame = self
             .outer
             .pop()
@@ -816,6 +877,7 @@ impl Lowerer<'_> {
             params: param_slots,
             self_slot,
             locals: function.locals,
+            captures: function.captures,
             body,
             source: self.source[span.start as usize..span.end as usize].to_owned(),
         });
@@ -867,7 +929,10 @@ impl Lowerer<'_> {
                 slot,
                 tdz: self.tdz(slot, true),
             },
-            Binding::Captured => self.captured(identifier),
+            Binding::Captured { slot, .. } => Expr::Load {
+                slot,
+                tdz: self.tdz(slot, true),
+            },
             Binding::Missing => match name {
                 "undefined" => Expr::Undefined,
                 "NaN" => Expr::Number(f64::NAN),
@@ -878,14 +943,6 @@ impl Lowerer<'_> {
                 _ => self.undeclared(identifier),
             },
         }
-    }
-
-    fn captured(&mut self, identifier: &IdentifierReference<'_>) -> Expr {
-        let construct = format!(
-            "capturing `{}` from an enclosing function or block",
-            identifier.name
-        );
-        self.unsupported(identifier.span.start, &construct)
     }
 
     fn undeclared(&mut self, identifier: &IdentifierReference<'_>) -> Expr {
@@ -899,15 +956,16 @@ impl Lowerer<'_> {
         Expr::Undefined
     }
 
-    /// A `let` or `const` of the program that a function uses may be accessed before or after its `init` statement
-    /// ran; any other slot is in its temporal dead zone where the lowering has not passed its `init` statement yet.
-    fn tdz(&self, slot: SlotId, shared: bool) -> Tdz {
+    /// A `let` or `const` that a function uses from the program or an enclosing function or block may be accessed
+    /// before or after its `init` statement ran; any other slot is in its temporal dead zone where the lowering has
+    /// not passed its `init` statement yet.
+    fn tdz(&self, slot: SlotId, outside: bool) -> Tdz {
         if !matches!(
             self.slots[slot.index()].kind,
             SlotKind::Let | SlotKind::Const
         ) {
             Tdz::Never
-        } else if shared {
+        } else if outside {
             Tdz::Check
         } else if self.initialized[slot.index()] {
             Tdz::Never
@@ -1052,13 +1110,9 @@ impl Lowerer<'_> {
 
     fn writable_slot(&mut self, target: &IdentifierReference<'_>) -> Option<(SlotId, Tdz)> {
         let name = target.name.as_str();
-        let (slot, shared) = match self.resolve(name) {
+        let (slot, outside) = match self.resolve(name) {
             Binding::Local(slot) => (slot, false),
-            Binding::Shared(slot) => (slot, true),
-            Binding::Captured => {
-                self.captured(target);
-                return None;
-            }
+            Binding::Shared(slot) | Binding::Captured { slot, .. } => (slot, true),
             Binding::Missing => {
                 self.undeclared(target);
                 return None;
@@ -1071,7 +1125,7 @@ impl Lowerer<'_> {
             );
             return None;
         }
-        Some((slot, self.tdz(slot, shared)))
+        Some((slot, self.tdz(slot, outside)))
     }
 
     /// A call through a property is a method call, which needs `this`; only `console.log(...)` is one.
@@ -2025,31 +2079,75 @@ mod tests {
     }
 
     #[test]
-    fn using_a_variable_of_an_enclosing_function_or_block_is_an_error() {
-        for (source, name, line, column) in [
-            ("function f(a) {\n  return () => a;\n}", "a", 2, 16),
-            (
-                "function f() {\n  let b;\n  function g() { b = 1; }\n}",
-                "b",
+    fn a_variable_of_an_enclosing_function_is_captured_through_a_cell() {
+        assert_eq!(
+            text("(function (a) {\n  let b = 1;\n  let c = 2;\n  return () => a + b;\n});"),
+            "slots\n  $0 param a captured\n  $1 let b captured\n  $2 let c\nbody\n  expr (function #1)\n\
+             function #0\n  captures $0:a $1:b\n  body\n    return (add (load $0:a) (load-checked $1:b))\n\
+             function #1\n  params $0:a\n  body\n    cell $1:b\n    init $1:b 1\n    init $2:c 2\n    \
+             return (function #0)\n"
+        );
+    }
+
+    #[test]
+    fn every_function_between_the_owner_and_the_use_captures_the_slot() {
+        assert_eq!(
+            text("(function () { var x; (() => () => { x = 1; }); });"),
+            "slots\n  $0 var x captured\nbody\n  expr (function #2)\nfunction #0\n  captures $0:x\n  body\n    \
+             expr (store $0:x 1)\nfunction #1\n  captures $0:x\n  body\n    return (function #0)\nfunction #2\n  \
+             body\n    cell $0:x\n    expr (function #1)\n"
+        );
+    }
+
+    #[test]
+    fn a_captured_block_variable_gets_a_cell_at_the_start_of_its_block() {
+        assert_eq!(
+            text("while (1) { let a; let b; (() => a); }"),
+            "slots\n  $0 let a captured\n  $1 let b\nbody\n  loop #0 while 1\n    cell $0:a\n    \
+             init $0:a undefined\n    init $1:b undefined\n    expr (function #0)\nfunction #0\n  captures $0:a\n  \
+             body\n    return (load-checked $0:a)\n"
+        );
+    }
+
+    #[test]
+    fn a_for_loop_copies_its_captured_header_variables_per_iteration() {
+        assert_eq!(
+            text("for (let i = 0, j = 0; ; ) (() => i);"),
+            "slots\n  $0 let i captured\n  $1 let j\nbody\n  block\n    cell $0:i\n    init $0:i 0\n    \
+             init $1:j 0\n    loop #0 fresh $0:i\n      expr (function #0)\nfunction #0\n  captures $0:i\n  body\n    \
+             return (load-checked $0:i)\n"
+        );
+        assert_eq!(
+            text("for (var i = 0; ; ) (() => i);"),
+            "slots\n  $0 var i shared\nbody\n  expr (store $0:i 0)\n  loop #0\n    expr (function #0)\n\
+             function #0\n  body\n    return (load $0:i)\n"
+        );
+    }
+
+    #[test]
+    fn a_nested_function_and_a_function_expression_can_call_themselves_from_inner_functions() {
+        assert_eq!(
+            text("(function () { function f() { return f; } });"),
+            "slots\n  $0 var f captured\nbody\n  expr (function #1)\nfunction #0 f\n  captures $0:f\n  body\n    \
+             return (load $0:f)\nfunction #1\n  body\n    cell $0:f\n    expr (store $0:f (function #0))\n"
+        );
+        assert_eq!(
+            text("(function h() { return () => h; });"),
+            "slots\n  $0 const h captured\nbody\n  expr (function #1)\nfunction #0\n  captures $0:h\n  body\n    \
+             return (load-checked $0:h)\nfunction #1 h\n  self $0:h\n  body\n    return (function #0)\n"
+        );
+    }
+
+    #[test]
+    fn assigning_to_a_captured_const_is_an_error() {
+        assert_eq!(
+            messages("(function () {\n  const c = 1;\n  (() => { c = 2; });\n});"),
+            [(
                 3,
-                18,
-            ),
-            ("{\n  let c;\n  (function () { c; });\n}", "c", 3, 18),
-            ("for (let i = 0; ;) {\n  (() => i);\n}", "i", 2, 10),
-            ("(function h() {\n  return () => h;\n});", "h", 2, 16),
-        ] {
-            assert_eq!(
-                messages(source),
-                [(
-                    line,
-                    column,
-                    format!(
-                        "capturing `{name}` from an enclosing function or block is not supported yet"
-                    )
-                )],
-                "{source}"
-            );
-        }
+                12,
+                "cannot assign to `c` because it is a constant".to_owned()
+            )]
+        );
     }
 
     #[test]

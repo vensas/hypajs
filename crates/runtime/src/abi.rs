@@ -4,7 +4,7 @@ use std::io::{self, Write};
 
 use crate::convert::{self, TypeOf};
 use crate::error::JsError;
-use crate::function::{Code, Function};
+use crate::function::{self, Cell, Code, Function};
 use crate::value::{Kind, Value};
 use crate::{ops, print};
 
@@ -141,17 +141,44 @@ pub unsafe extern "C" fn hypajs_throw_tdz(name: *const u8, length: usize) -> ! {
     JsError::ReferenceError(format!("Cannot access '{name}' before initialization")).throw()
 }
 
-/// Allocates a function object. `name` and `source` are strings; the name is empty for an anonymous function.
+/// Allocates a function object. `name` and `source` are strings; the name is empty for an anonymous function. The
+/// function object keeps the `count` cells of its captured variables.
+///
+/// # Safety
+///
+/// `cells` points to `count` cells, or `count` is 0.
 #[unsafe(no_mangle)]
-pub extern "C" fn hypajs_new_function(
+pub unsafe extern "C" fn hypajs_new_function(
     code: Code,
     name: Value,
     length: usize,
     source: Value,
+    cells: *const Cell,
+    count: usize,
 ) -> Value {
     let name = name.as_string().expect("a function name is a string");
     let source = source.as_string().expect("a function source is a string");
-    Function::new(code, name, length, source).as_value()
+    let captures = if count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(cells, count) }.to_vec()
+    };
+    Function::closure(code, name, length, source, captures).as_value()
+}
+
+/// Allocates the cell of a captured variable, holding `value`.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_new_cell(value: Value) -> Cell {
+    function::new_cell(value)
+}
+
+/// The cell of the captured variable at `index` of the function object `callee`.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_capture(callee: Value, index: usize) -> Cell {
+    callee
+        .as_function()
+        .and_then(|function| function.capture(index))
+        .expect("compiled code reads only the captures of its own function")
 }
 
 /// The argument at `index`, or `undefined` beyond the `count` arguments of the call.
