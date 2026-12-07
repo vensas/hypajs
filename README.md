@@ -58,7 +58,7 @@ every test below the directories in `tests/test262/selection`, builds each with 
 runs the binary, then prints a line such as:
 
 ```
-test262 169bb1606b2f: 1234 passed, 18000 failed, 4600 skipped
+test262 169bb1606b2f: 2491 passed, 3644 failed, 17697 skipped
 ```
 
 A test is skipped when its `flags` include `async`, `module`, `CanBlockIsFalse` or `CanBlockIsTrue`, or when its

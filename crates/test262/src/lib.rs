@@ -438,6 +438,24 @@ mod tests {
     }
 
     #[test]
+    fn a_harness_replacement_wins_over_test262() {
+        let root =
+            std::env::temp_dir().join(format!("hypajs-test262-harness-{}", std::process::id()));
+        let checkout = root.join("checkout");
+        fs::create_dir_all(root.join("tests/test262/harness")).unwrap();
+        fs::create_dir_all(checkout.join("harness")).unwrap();
+        fs::write(root.join("tests/test262/harness/assert.js"), "ours").unwrap();
+        fs::write(checkout.join("harness/assert.js"), "theirs").unwrap();
+        fs::write(checkout.join("harness/sta.js"), "upstream").unwrap();
+        let setup = Setup::new(root.clone());
+
+        assert_eq!(harness(&setup, &checkout, "assert.js").unwrap(), "ours");
+        assert_eq!(harness(&setup, &checkout, "sta.js").unwrap(), "upstream");
+        assert!(harness(&setup, &checkout, "missing.js").is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn tests_are_collected_sorted_without_fixtures() {
         let root =
             std::env::temp_dir().join(format!("hypajs-test262-collect-{}", std::process::id()));
