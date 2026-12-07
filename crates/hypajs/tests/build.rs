@@ -64,6 +64,7 @@ fn a_tdz_access_is_an_uncaught_reference_error() {
         ("tdz-load.js", "early"),
         ("tdz-store.js", "late"),
         ("tdz-in-loop.js", "inLoop"),
+        ("tdz-in-function.js", "limit"),
     ] {
         let output = build_and_run("tdz", &Path::new(PROGRAMS).join(program));
 
@@ -94,6 +95,24 @@ fn reading_a_property_of_undefined_is_an_uncaught_type_error() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         "Uncaught TypeError: Cannot read properties of undefined (reading 'length')\n"
+    );
+}
+
+#[test]
+fn calling_a_value_that_is_not_a_function_is_an_uncaught_type_error() {
+    let output = build_and_run(
+        "not-a-function",
+        &Path::new(PROGRAMS).join("not-a-function.js"),
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "before\nargument evaluated\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "Uncaught TypeError: x is not a function\n"
     );
 }
 

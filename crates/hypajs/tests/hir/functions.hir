@@ -1,0 +1,30 @@
+slots
+  $0 var fib shared
+  $1 const square
+  $2 let counter shared
+  $3 const count
+  $4 param n
+  $5 param x
+  $6 const tick
+  $7 temp
+body
+  expr (store $0:fib (function #0))
+  expr (console.log (call (load $0:fib) 10))
+  init $1:square (function #1)
+  init $2:counter 0
+  init $3:count (function #2)
+  expr (call (call (load $3:count)))
+  expr (call (load $1:square) 2 3)
+function #0 fib
+  params $4:n
+  body
+    return (cond (lt (load $4:n) 2) (load $4:n) (add (call (load $0:fib) (sub (load $4:n) 1)) (call (load $0:fib) (sub (load $4:n) 2))))
+function #1 square
+  params $5:x
+  body
+    return (mul (load $5:x) (load $5:x))
+function #2 tick
+  self $6:tick
+  body
+    expr (sequence (store $7 (to-number (load-checked $2:counter))) (store-checked $2:counter (add (load $7) 1)) (load $7))
+    return (load $6:tick)
