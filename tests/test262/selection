@@ -1,0 +1,2 @@
+# Directories of the test262 checkout that `cargo test262` runs.
+test/language
