@@ -37,5 +37,10 @@
   `typeof` gives `function` and calling a value that is not a function is an uncaught TypeError. A function can use
   the program's top-level variables; using a variable of an enclosing function or block is a build error until
   closures exist. Heap values in the runtime now point at an object header that names their kind.
+- Add closures: a function can read and write the variables of every enclosing function and block. Only captured
+  variables move to the heap, each into its own cell, and a function object holds the cells it uses. Each block entry
+  and each loop iteration gets fresh captured `let` and `const` variables, and `for (let ...)` copies its header
+  variables into every iteration, while a `var` stays one variable. A nested function can call itself by its own name.
+  `dump-hir` marks captured slots and prints `cell`, `captures` and `fresh`.
 - CI checks pull requests on Linux only and checks pushes to `main` and manual runs on Linux and macOS. Each
   check times out after 30 minutes.
