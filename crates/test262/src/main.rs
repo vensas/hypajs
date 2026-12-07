@@ -34,7 +34,12 @@ fn main() -> ExitCode {
                 }
             };
             let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
-            match execute(&Setup::new(root), &options, compiler) {
+            match execute(
+                &Setup::new(root),
+                &options,
+                compiler,
+                &mut io::stdout().lock(),
+            ) {
                 Ok(true) => ExitCode::SUCCESS,
                 Ok(false) => ExitCode::FAILURE,
                 Err(error) => fail(&error),

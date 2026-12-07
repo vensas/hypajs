@@ -53,9 +53,10 @@ cargo test262
 
 `cargo test262` runs the [test262](https://github.com/tc39/test262) conformance suite with hypajs. It needs `git`
 and the same `clang` as the tests, but not Node. On the first run it fetches the test262 commit in
-`tests/test262/revision` into `target/test262`; `--test262 <DIR>` uses another checkout of that commit. It runs
-every test below the directories in `tests/test262/selection`, builds each with the harness files it includes and
-runs the binary, then prints a line such as:
+`tests/test262/revision` into `target/test262`. `--test262 <DIR>` uses another checkout instead, which must
+already be at that commit: the run fails otherwise and never fetches into it. It runs every test below the
+directories in `tests/test262/selection`, builds each with the harness files it includes and runs the binary, then
+prints a line such as:
 
 ```
 test262 169bb1606b2f: 2491 passed, 3644 failed, 17697 skipped

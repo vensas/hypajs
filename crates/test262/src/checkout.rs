@@ -39,10 +39,15 @@ pub fn ensure(directory: &Path, revision: &str) -> Result<(), String> {
         directory,
         &["checkout", "--quiet", "--detach", "FETCH_HEAD"],
     )?;
+    check(directory, revision)
+}
+
+/// Checks that `directory`, a checkout the user named, is at `revision`. It is never fetched or moved.
+pub fn check(directory: &Path, revision: &str) -> Result<(), String> {
     match head(directory) {
         Some(head) if head == revision => Ok(()),
         head => Err(format!(
-            "'{}' is at {} after the fetch, not at {revision}",
+            "'{}' is at {}, not at the pinned test262 commit {revision}",
             directory.display(),
             head.as_deref().unwrap_or("no commit")
         )),
@@ -92,5 +97,41 @@ mod tests {
         assert!(parse_revision("main\n").is_err());
         assert!(parse_revision("169bb16\n").is_err());
         assert!(parse_revision("# nothing\n").is_err());
+    }
+
+    #[test]
+    fn a_checkout_at_another_commit_is_rejected_and_left_alone() {
+        let directory =
+            std::env::temp_dir().join(format!("hypajs-test262-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        for arguments in [
+            &["init", "--quiet"][..],
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "empty",
+            ],
+        ] {
+            git(&directory, arguments).unwrap();
+        }
+        let actual = head(&directory).unwrap();
+        let pinned = "0".repeat(40);
+
+        assert_eq!(check(&directory, &actual), Ok(()));
+        let error = check(&directory, &pinned).unwrap_err();
+        assert!(
+            error.contains(&actual) && error.contains(&pinned),
+            "{error}"
+        );
+        assert_eq!(head(&directory), Some(actual));
+        assert!(check(&directory.join("missing"), &pinned).is_err());
+        fs::remove_dir_all(&directory).unwrap();
     }
 }

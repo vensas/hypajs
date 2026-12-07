@@ -9,6 +9,7 @@ pub mod runner;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -26,7 +27,7 @@ test/language/expressions/addition.
 Options:
       --update        Rewrite the pass list with the tests that pass (needs the whole selection)
   -j, --jobs <N>      Run N tests at once [default: the number of CPUs]
-      --test262 <DIR> Use the test262 checkout in DIR [default: target/test262]
+      --test262 <DIR> Use the test262 checkout in DIR, at the pinned commit [default: target/test262]
   -v, --verbose       Print every failed and skipped test with its reason
   -h, --help          Print help
 ";
@@ -203,13 +204,27 @@ fn harness(setup: &Setup, checkout: &Path, name: &str) -> Result<String, String>
 }
 
 /// Runs the selection and reports it. Returns whether the run matches the pass list.
-pub fn execute(setup: &Setup, options: &Options, compiler: Vec<OsString>) -> Result<bool, String> {
+pub fn execute(
+    setup: &Setup,
+    options: &Options,
+    compiler: Vec<OsString>,
+    out: &mut dyn Write,
+) -> Result<bool, String> {
+    let mut say = |line: String| {
+        writeln!(out, "{line}").map_err(|error| format!("cannot write the report: {error}"))
+    };
     let revision = checkout::parse_revision(&setup.read("revision")?)?;
-    let checkout = options
-        .test262
-        .clone()
-        .unwrap_or_else(|| setup.root.join("target/test262"));
-    checkout::ensure(&checkout, &revision)?;
+    let checkout = match &options.test262 {
+        Some(directory) => {
+            checkout::check(directory, &revision)?;
+            directory.clone()
+        }
+        None => {
+            let directory = setup.root.join("target/test262");
+            checkout::ensure(&directory, &revision)?;
+            directory
+        }
+    };
     let features: BTreeSet<String> = setup.lines("features")?.into_iter().collect();
     let tests: Vec<String> = collect(&checkout, &setup.lines("selection")?)?
         .into_iter()
@@ -237,13 +252,13 @@ pub fn execute(setup: &Setup, options: &Options, compiler: Vec<OsString>) -> Res
             }
             Outcome::Fail(reason) => {
                 if options.verbose {
-                    println!("FAIL    {test}: {reason}");
+                    say(format!("FAIL    {test}: {reason}"))?;
                 }
                 failed.insert(test.clone());
             }
             Outcome::Skip(reason) => {
                 if options.verbose {
-                    println!("SKIP    {test}: {reason}");
+                    say(format!("SKIP    {test}: {reason}"))?;
                 }
                 skipped += 1;
             }
@@ -264,38 +279,43 @@ pub fn execute(setup: &Setup, options: &Options, compiler: Vec<OsString>) -> Res
                 _ => None,
             })
             .unwrap_or_default();
-        println!("REGRESSED {test}: {reason}");
+        say(format!("REGRESSED {test}: {reason}"))?;
     }
     for test in &comparison.missing {
-        println!("MISSING {test}: on the pass list, but skipped or not in the selection");
+        say(format!(
+            "MISSING {test}: on the pass list, but skipped or not in the selection"
+        ))?;
     }
     for test in &comparison.unlisted {
-        println!("NEW     {test}: passes, but is not on the pass list");
+        say(format!(
+            "NEW     {test}: passes, but is not on the pass list"
+        ))?;
     }
-    println!(
-        "{}",
-        summary(&revision, passed.len(), failed.len(), skipped)
-    );
+    say(summary(&revision, passed.len(), failed.len(), skipped))?;
 
     if options.update {
         let path = setup.pass_list();
         fs::write(&path, passlist::render(&passed))
             .map_err(|error| format!("cannot write '{}': {error}", path.display()))?;
-        println!("Wrote {} tests to {}", passed.len(), path.display());
+        say(format!(
+            "Wrote {} tests to {}",
+            passed.len(),
+            path.display()
+        ))?;
         return Ok(true);
     }
     if !comparison.unlisted.is_empty() {
-        println!(
+        say(format!(
             "{} tests pass but are not on the pass list; run `cargo test262 --update` to add them",
             comparison.unlisted.len()
-        );
+        ))?;
     }
     if !comparison.is_success() {
-        println!(
+        say(format!(
             "{} tests on the pass list failed and {} did not run",
             comparison.regressions.len(),
             comparison.missing.len()
-        );
+        ))?;
     }
     Ok(comparison.is_success())
 }
@@ -476,6 +496,101 @@ mod tests {
             ["test/a/1.js", "test/b/2.js"]
         );
         assert!(collect(&root, &["missing".to_owned()]).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A compiler that rejects programs containing `FAILME` and otherwise writes a program that exits 0.
+    #[cfg(unix)]
+    fn stub_compiler() -> Vec<OsString> {
+        let script = r#"if grep -q FAILME "$1"; then echo "$1:1:1: error: rejected" >&2; exit 1; fi
+printf '#!/bin/sh\nexit 0\n' > "$2" && chmod +x "$2""#;
+        ["/bin/sh", "-c", script, "stub"]
+            .into_iter()
+            .map(OsString::from)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_reports_regressions_and_new_passes_and_update_rewrites_the_pass_list() {
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!("hypajs-test262-run-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let checkout = root.join("checkout");
+        let config = root.join("tests/test262");
+        fs::create_dir_all(checkout.join("test")).unwrap();
+        fs::create_dir_all(checkout.join("harness")).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let header = "/*---\nflags: [onlyStrict]\n---*/\n";
+        fs::write(checkout.join("test/a.js"), header).unwrap();
+        fs::write(checkout.join("test/b.js"), format!("{header}FAILME")).unwrap();
+        fs::write(checkout.join("test/c.js"), header).unwrap();
+        fs::write(checkout.join("test/d.js"), "/*---\nflags: [async]\n---*/\n").unwrap();
+        fs::write(checkout.join("harness/assert.js"), "").unwrap();
+        fs::write(checkout.join("harness/sta.js"), "").unwrap();
+        let vcs = |arguments: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&checkout)
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        vcs(&["init", "--quiet"]);
+        vcs(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "empty",
+        ]);
+        let revision = vcs(&["rev-parse", "HEAD"]);
+        fs::write(config.join("revision"), revision.trim()).unwrap();
+        fs::write(config.join("selection"), "test\n").unwrap();
+        fs::write(config.join("features"), "").unwrap();
+        fs::write(config.join("passing"), "test/a.js\ntest/b.js\n").unwrap();
+        let setup = Setup::new(root.clone());
+        let mut options = Options {
+            update: false,
+            jobs: Some(2),
+            test262: Some(checkout.clone()),
+            verbose: false,
+            filters: Vec::new(),
+        };
+
+        let mut report = Vec::new();
+        let success = execute(&setup, &options, stub_compiler(), &mut report).unwrap();
+        let report = String::from_utf8(report).unwrap();
+
+        assert!(!success, "{report}");
+        assert!(
+            report.contains("REGRESSED test/b.js: strict: build failed: rejected"),
+            "{report}"
+        );
+        assert!(report.contains("NEW     test/c.js"), "{report}");
+        assert!(
+            report.contains(": 2 passed, 1 failed, 1 skipped"),
+            "{report}"
+        );
+
+        options.update = true;
+        let mut report = Vec::new();
+        assert!(execute(&setup, &options, stub_compiler(), &mut report).unwrap());
+        assert_eq!(
+            fs::read_to_string(config.join("passing")).unwrap(),
+            passlist::render(&["test/a.js".to_owned(), "test/c.js".to_owned()].into())
+        );
+
+        options.update = false;
+        let mut report = Vec::new();
+        assert!(execute(&setup, &options, stub_compiler(), &mut report).unwrap());
         fs::remove_dir_all(&root).unwrap();
     }
 }

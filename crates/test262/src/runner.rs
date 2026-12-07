@@ -483,4 +483,25 @@ mod tests {
         );
         assert!(judge(Some(&expected), &built(), Some(&ran(0, ""))).is_err());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_past_its_timeout_is_killed() {
+        let log =
+            std::env::temp_dir().join(format!("hypajs-test262-timeout-{}", std::process::id()));
+        let mut sleeping = Command::new("sleep");
+        sleeping.arg("5");
+        let started = Instant::now();
+
+        let (code, timed_out, _) = execute(sleeping, &log, Duration::from_millis(100)).unwrap();
+
+        assert!(timed_out);
+        assert_eq!(code, None);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        let (code, timed_out, _) =
+            execute(Command::new("true"), &log, Duration::from_secs(5)).unwrap();
+        assert!(!timed_out);
+        assert_eq!(code, Some(0));
+        fs::remove_file(&log).unwrap();
+    }
 }
