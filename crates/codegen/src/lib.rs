@@ -1275,6 +1275,88 @@ mod tests {
     }
 
     #[test]
+    fn a_call_passes_the_callee_the_arguments_and_the_callee_text() {
+        let ir = ir("var f; f(1, 2); f();");
+        let one = Value::from_i32(1).to_bits() as i64;
+
+        assert!(ir.contains("%args1 = alloca [2 x i64]"), "{ir}");
+        assert!(ir.contains(&format!("store i64 {one}, ptr %r2")), "{ir}");
+        assert!(
+            ir.contains("@name.0 = private unnamed_addr constant [1 x i8] c\"f\""),
+            "{ir}"
+        );
+        assert!(
+            ir.contains(
+                "%r4 = call i64 @hypajs_call(i64 %r0, ptr %args1, i64 2, ptr @name.0, i64 1)"
+            ),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("= call i64 @hypajs_call(i64 %r5, ptr null, i64 0, ptr @name.1, i64 1)"),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_shared_let_is_a_global_that_a_function_checks() {
+        let ir = ir("function f() { return x; }\nlet x = 1;");
+        let uninitialized = Value::UNINITIALIZED.to_bits() as i64;
+        let function = function_ir(&ir, 0);
+
+        assert!(
+            ir.contains(&format!("@slot.1 = internal global i64 {uninitialized}")),
+            "{ir}"
+        );
+        assert!(
+            ir.contains(&format!(
+                "store i64 {}, ptr @slot.1",
+                Value::from_i32(1).to_bits() as i64
+            )),
+            "{ir}"
+        );
+        assert!(
+            function.contains(&format!(
+                "%r0 = load i64, ptr @slot.1\n  %r1 = icmp eq i64 %r0, {uninitialized}\n  \
+                 br i1 %r1, label %tdz.throw.0, label %tdz.ok.1\ntdz.throw.0:\n  \
+                 call void @hypajs_throw_tdz(ptr @name.2, i64 1)\n  unreachable\ntdz.ok.1:\n  ret i64 %r0\n"
+            )),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_shared_var_starts_as_undefined_and_is_not_checked() {
+        let ir = ir("var v; function f() { v = 2; }");
+
+        assert!(
+            ir.contains(&format!(
+                "@slot.0 = internal global i64 {}",
+                Value::UNDEFINED.to_bits() as i64
+            )),
+            "{ir}"
+        );
+        assert!(
+            function_ir(&ir, 0).contains(&format!(
+                "store i64 {}, ptr @slot.0",
+                Value::from_i32(2).to_bits() as i64
+            )),
+            "{ir}"
+        );
+        assert!(!ir.contains("icmp eq"), "{ir}");
+    }
+
+    #[test]
+    fn a_named_function_expression_stores_its_callee_in_its_name() {
+        let ir = ir("(function g() { return g; });");
+
+        assert!(
+            function_ir(&ir, 0)
+                .contains("store i64 %callee, ptr %slot.0\n  %r0 = load i64, ptr %slot.0"),
+            "{ir}"
+        );
+    }
+
+    #[test]
     fn a_captured_slot_lives_in_a_cell_and_an_uncaptured_one_in_the_frame() {
         let ir = ir("function f() { let a = 1; let b = 2; return () => a; }");
         let outer = function_ir(&ir, 1);
