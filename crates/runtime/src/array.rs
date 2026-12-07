@@ -224,7 +224,7 @@ fn to_uint32(number: f64) -> u32 {
 }
 
 /// ECMAScript ToLength: an integer from 0 to 2^53 - 1.
-fn to_length(value: Value) -> f64 {
+pub(crate) fn to_length(value: Value) -> f64 {
     let number = to_number(value);
     if number.is_nan() || number <= 0.0 {
         0.0

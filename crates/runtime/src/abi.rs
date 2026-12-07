@@ -315,7 +315,7 @@ pub extern "C" fn hypajs_error_constructor(kind: u64) -> Value {
 }
 
 /// Allocates a function object. `name` and `source` are strings; the name is empty for an anonymous function. The
-/// function object keeps the `count` cells of its captured variables.
+/// function object keeps the `count` cells of its captured variables. A `constructor` can be called with `new`.
 ///
 /// # Safety
 ///
@@ -328,6 +328,7 @@ pub unsafe extern "C" fn hypajs_new_function(
     source: Value,
     cells: *const Cell,
     count: usize,
+    constructor: bool,
 ) -> Value {
     let name = name.as_string().expect("a function name is a string");
     let source = source.as_string().expect("a function source is a string");
@@ -336,7 +337,53 @@ pub unsafe extern "C" fn hypajs_new_function(
     } else {
         unsafe { std::slice::from_raw_parts(cells, count) }.to_vec()
     };
-    Function::closure(code, name, length, source, captures).as_value()
+    Function::closure(code, name, length, source, captures, constructor).as_value()
+}
+
+/// `new callee(...arguments)` with `count` arguments. Throws a TypeError when `callee` is no constructor; `text`
+/// names the callee in its message.
+///
+/// # Safety
+///
+/// `arguments` points to `count` initialised values, or `count` is 0. `text` points to `length` bytes of UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hypajs_construct(
+    callee: Value,
+    arguments: *const Value,
+    count: usize,
+    text: *const u8,
+    length: usize,
+) -> Value {
+    let arguments = if count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(arguments, count) }
+    };
+    let text = unsafe { std::slice::from_raw_parts(text, length) };
+    ops::construct(callee, arguments, &String::from_utf8_lossy(text)).unwrap_or_else(raise_error)
+}
+
+/// `value instanceof target` as a boolean value. Throws a TypeError when `target` is not callable or its `prototype`
+/// is no object.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_instance_of(value: Value, target: Value) -> Value {
+    ops::instance_of(value, target).map_or_else(raise_error, Value::from_bool)
+}
+
+/// The `this` of the program's top level.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_module_this() -> Value {
+    object::module_this().as_value()
+}
+
+/// The `this` of a sloppy function: `undefined` and `null` become the stand-in for the global object, and any other
+/// value stays as it is, also a primitive, because there are no wrapper objects yet.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_sloppy_this(this: Value) -> Value {
+    match this.kind() {
+        Kind::Undefined | Kind::Null => object::global_this().as_value(),
+        _ => this,
+    }
 }
 
 /// Allocates the cell of a captured variable, holding `value`.

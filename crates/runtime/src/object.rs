@@ -120,10 +120,11 @@ impl ObjectHeader {
     }
 
     fn own_property(&'static self, key: PropertyKey) -> Option<Value> {
-        if let Some(function) = self.as_function()
-            && let Some(value) = function.builtin_property(key.string())
-        {
-            return Some(value);
+        if let Some(function) = self.as_function() {
+            if let Some(value) = function.builtin_property(key.string()) {
+                return Some(value);
+            }
+            function.prepare_property(key);
         }
         if let Some(array) = self.as_array() {
             if let Some(index) = key.array_index() {
@@ -133,6 +134,11 @@ impl ObjectHeader {
                 return Some(array.length_value());
             }
         }
+        self.data().properties.borrow().get(key)
+    }
+
+    /// The value of an own property in the dictionary, without the built-in properties of functions and arrays.
+    pub(crate) fn own_data_property(&'static self, key: PropertyKey) -> Option<Value> {
         self.data().properties.borrow().get(key)
     }
 
@@ -208,10 +214,14 @@ impl ObjectHeader {
             .insert(key, value, false);
     }
 
-    /// Removes an own property. A function's `length` and `name` cannot be removed yet, and an array's `length`
-    /// cannot be removed at all.
+    /// Removes an own property. A function's `length` and `name` cannot be removed yet, and an array's `length` and
+    /// a constructor's `prototype` cannot be removed at all.
     pub fn delete(&'static self, key: PropertyKey) -> bool {
-        if self.is_read_only(key) {
+        if self.is_read_only(key)
+            || self
+                .as_function()
+                .is_some_and(|function| function.is_permanent(key))
+        {
             return false;
         }
         if let Some(array) = self.as_array() {
@@ -333,8 +343,25 @@ impl Object {
 
 thread_local! {
     static OBJECT_PROTOTYPE: &'static ObjectHeader = Object::with_prototype(None).header();
-    static FUNCTION_PROTOTYPE: &'static ObjectHeader =
-        Object::with_prototype(Some(object_prototype())).header();
+    static FUNCTION_PROTOTYPE: &'static ObjectHeader = {
+        let prototype = Object::with_prototype(Some(object_prototype())).header();
+        crate::function::install_methods(prototype);
+        prototype
+    };
+    static MODULE_THIS: &'static ObjectHeader = Object::new().header();
+    static GLOBAL_THIS: &'static ObjectHeader = Object::new().header();
+}
+
+/// The `this` of the program's top level, an empty object like the `module.exports` that Node passes a CommonJS
+/// module.
+pub fn module_this() -> &'static ObjectHeader {
+    MODULE_THIS.with(|object| *object)
+}
+
+/// What `this` is in a sloppy function called with `undefined` or `null`: an empty object that stands in for the
+/// global object, which hypajs does not have.
+pub fn global_this() -> &'static ObjectHeader {
+    GLOBAL_THIS.with(|object| *object)
 }
 
 /// `Object.prototype`, the end of every prototype chain that a program does not change.
@@ -342,7 +369,8 @@ pub fn object_prototype() -> &'static ObjectHeader {
     OBJECT_PROTOTYPE.with(|prototype| *prototype)
 }
 
-/// `Function.prototype`, the prototype of every function. It is an ordinary object without methods yet.
+/// `Function.prototype`, the prototype of every function: an ordinary object with the methods `call`, `apply` and
+/// `bind`.
 pub fn function_prototype() -> &'static ObjectHeader {
     FUNCTION_PROTOTYPE.with(|prototype| *prototype)
 }

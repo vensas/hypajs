@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 
 use crate::convert::{to_number, to_string};
 use crate::error::JsError;
+use crate::function::Function;
 use crate::object::{PropertyKey, array_index, object_prototype};
 use crate::string::JsString;
 use crate::value::{Kind, Value};
@@ -247,6 +248,59 @@ pub fn has_property(key: Value, object: Value) -> Result<bool, JsError> {
             to_string(key).to_string_lossy(),
             to_string(object).to_string_lossy()
         ))),
+    }
+}
+
+/// `value instanceof target`. A right operand that is no object or not callable throws a TypeError.
+pub fn instance_of(value: Value, target: Value) -> Result<bool, JsError> {
+    let Some(object) = target.as_object() else {
+        return Err(JsError::TypeError(
+            "Right-hand side of 'instanceof' is not an object".to_owned(),
+        ));
+    };
+    let Some(function) = object.as_function() else {
+        return Err(JsError::TypeError(
+            "Right-hand side of 'instanceof' is not callable".to_owned(),
+        ));
+    };
+    ordinary_has_instance(value, function)
+}
+
+/// ECMAScript OrdinaryHasInstance: whether the `prototype` of the function, or of the target of a bound function, is
+/// on the prototype chain of `value`. A primitive is no instance; a `prototype` that is no object throws a TypeError.
+pub(crate) fn ordinary_has_instance(
+    value: Value,
+    function: &'static Function,
+) -> Result<bool, JsError> {
+    let function = function.bound_target();
+    let Some(object) = value.as_object() else {
+        return Ok(false);
+    };
+    let prototype = function.header().get(
+        PropertyKey::new(JsString::new("prototype")),
+        function.as_value(),
+    );
+    let Some(prototype) = prototype.as_object() else {
+        return Err(JsError::TypeError(format!(
+            "Function has non-object prototype '{}' in instanceof check",
+            to_string(prototype).to_string_lossy()
+        )));
+    };
+    let mut current = object.prototype();
+    while let Some(link) = current {
+        if std::ptr::eq(link, prototype) {
+            return Ok(true);
+        }
+        current = link.prototype();
+    }
+    Ok(false)
+}
+
+/// `new callee(...arguments)`. A callee that is no constructor throws a TypeError that names it with `text`.
+pub fn construct(callee: Value, arguments: &[Value], text: &str) -> Result<Value, JsError> {
+    match callee.as_function() {
+        Some(function) if function.is_constructor() => Ok(function.construct(arguments)),
+        _ => Err(JsError::TypeError(format!("{text} is not a constructor"))),
     }
 }
 

@@ -101,7 +101,7 @@ impl Builtins {
                 ErrorKind::RangeError => construct::<2>,
                 ErrorKind::ReferenceError => construct::<3>,
             };
-            Function::native(code, kind.name(), 1)
+            Function::native_constructor(code, kind.name(), 1)
         });
         for kind in ErrorKind::ALL {
             let prototype = prototypes[kind as usize];
