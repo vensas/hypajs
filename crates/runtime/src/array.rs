@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use crate::convert::{to_number, to_string};
 use crate::error::JsError;
+use crate::exception::{raise_error, report_uncaught};
 use crate::function::{Code, Function};
 use crate::object::{Object, ObjectData, ObjectHeader, ObjectKind, PropertyKey, object_prototype};
 use crate::print::number_to_string;
@@ -264,11 +265,11 @@ unsafe fn arguments<'a>(arguments: *const Value, count: usize) -> &'a [Value] {
 
 unsafe extern "C" fn push(_: Value, this: Value, values: *const Value, count: usize) -> Value {
     let items = unsafe { arguments(values, count) };
-    array_push(this, items).unwrap_or_else(|error| error.throw())
+    array_push(this, items).unwrap_or_else(raise_error)
 }
 
 unsafe extern "C" fn pop(_: Value, this: Value, _: *const Value, _: usize) -> Value {
-    array_pop(this).unwrap_or_else(|error| error.throw())
+    array_pop(this).unwrap_or_else(raise_error)
 }
 
 /// `Array.prototype.push`: appends the items and returns the new length.
@@ -337,14 +338,15 @@ thread_local! {
 
 /// `Array.prototype.join` with `,`, which ToString of an array returns: `undefined`, `null` and holes become empty
 /// strings, and an array met again inside itself joins to the empty string. A result beyond the maximum string
-/// length throws an uncaught RangeError.
+/// length is an uncaught RangeError even inside `try`: ToString can't throw yet.
 pub(crate) fn join(array: &'static Array) -> JsString {
     let pointer: *const Array = array;
     if JOINING.with_borrow(|joining| joining.contains(&pointer)) {
         return JsString::from_latin1(&[]);
     }
     let length = array.length() as usize;
-    let too_long = || JsError::RangeError("Invalid string length".to_owned()).throw();
+    let too_long =
+        || report_uncaught(JsError::RangeError("Invalid string length".to_owned()).into_value());
     if length > MAX_LENGTH + 1 {
         too_long();
     }

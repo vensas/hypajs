@@ -26,6 +26,8 @@ pub enum ObjectKind {
     Array = 2,
     /// The iterator a `for`-`of` loop keeps internally; programs never see it.
     Iterator = 3,
+    /// An object made by an error constructor or thrown by the runtime. It has the layout of [`Object`].
+    Error = 4,
 }
 
 /// The start of every heap object. The rest of the object is reached through `&ObjectHeader` and changes, so the
@@ -67,13 +69,19 @@ impl ObjectHeader {
         (self.kind == ObjectKind::Array).then(|| unsafe { self.as_ptr().cast().as_ref() })
     }
 
+    pub fn is_error(&self) -> bool {
+        self.kind == ObjectKind::Error
+    }
+
     pub(crate) fn as_iterator(&'static self) -> Option<&'static ArrayIterator> {
         (self.kind == ObjectKind::Iterator).then(|| unsafe { self.as_ptr().cast().as_ref() })
     }
 
     pub(crate) fn data(&'static self) -> &'static ObjectData {
         match self.kind {
-            ObjectKind::Object => &unsafe { self.as_ptr().cast::<Object>().as_ref() }.data,
+            ObjectKind::Object | ObjectKind::Error => {
+                &unsafe { self.as_ptr().cast::<Object>().as_ref() }.data
+            }
             ObjectKind::Function => unsafe { self.as_ptr().cast::<Function>().as_ref() }.data(),
             ObjectKind::Array => unsafe { self.as_ptr().cast::<Array>().as_ref() }.data(),
             ObjectKind::Iterator => {
@@ -299,8 +307,17 @@ impl Object {
 
     /// Allocates an object with the prototype, `None` for `null`. It is never freed.
     pub fn with_prototype(prototype: Option<&'static ObjectHeader>) -> &'static Object {
+        Object::of_kind(ObjectKind::Object, prototype)
+    }
+
+    /// Allocates an error object with the prototype of its constructor. It is never freed.
+    pub(crate) fn error(prototype: &'static ObjectHeader) -> &'static Object {
+        Object::of_kind(ObjectKind::Error, Some(prototype))
+    }
+
+    fn of_kind(kind: ObjectKind, prototype: Option<&'static ObjectHeader>) -> &'static Object {
         Box::leak(Box::new(Object {
-            header: ObjectHeader::new(ObjectKind::Object),
+            header: ObjectHeader::new(kind),
             data: ObjectData::new(prototype),
         }))
     }

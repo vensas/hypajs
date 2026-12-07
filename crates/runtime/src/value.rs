@@ -48,6 +48,9 @@ impl Value {
     pub const UNINITIALIZED: Value = Value(TAG_UNDEFINED << TAG_SHIFT | 1);
     /// An array element that does not exist, a hole. No JavaScript value has these bits; they read as `undefined`.
     pub const HOLE: Value = Value(TAG_UNDEFINED << TAG_SHIFT | 2);
+    /// What a runtime function or a compiled function returns when it throws; the thrown value waits as the pending
+    /// exception. No JavaScript value has these bits; they read as `undefined`.
+    pub const EXCEPTION: Value = Value(TAG_UNDEFINED << TAG_SHIFT | 3);
 
     pub const fn from_bool(value: bool) -> Value {
         if value { Value::TRUE } else { Value::FALSE }
@@ -316,6 +319,10 @@ mod tests {
         assert_eq!(Value::HOLE.kind(), Kind::Undefined);
         assert_ne!(Value::HOLE, Value::UNDEFINED);
         assert_ne!(Value::HOLE, Value::UNINITIALIZED);
+        assert_eq!(Value::EXCEPTION.kind(), Kind::Undefined);
+        for marker in [Value::UNDEFINED, Value::UNINITIALIZED, Value::HOLE] {
+            assert_ne!(Value::EXCEPTION, marker);
+        }
     }
 
     #[test]

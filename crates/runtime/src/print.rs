@@ -2,6 +2,7 @@ use std::fmt::Write;
 
 use crate::array::{Array, array_prototype};
 use crate::convert::{to_number, to_string};
+use crate::error::error_summary;
 use crate::function::Function;
 use crate::object::{ObjectHeader, PropertyKey, function_prototype, object_prototype};
 use crate::parse::{parse_float, parse_int};
@@ -195,6 +196,13 @@ impl Inspector {
         let open = match object.as_function() {
             Some(function) => {
                 base = function_base(function, constructor.as_deref());
+                if entries.is_empty() {
+                    return base;
+                }
+                utf16("{")
+            }
+            None if object.is_error() => {
+                base = utf16(&format!("[{}]", error_summary(object)));
                 if entries.is_empty() {
                     return base;
                 }
@@ -1175,6 +1183,19 @@ mod tests {
         let prototype_is_function = object(&[]);
         set(prototype_is_function, "__proto__", named);
         assert_eq!(inspect(prototype_is_function), "Function {}");
+    }
+
+    #[test]
+    fn an_error_prints_as_node_prints_an_error_without_a_stack() {
+        let error = crate::error::JsError::TypeError("boom".to_owned()).into_value();
+        let empty = crate::error::new_error(crate::error::ErrorKind::Error, JsString::new(""));
+
+        assert_eq!(inspect(error), "[TypeError: boom]");
+        assert_eq!(inspect(empty), "[Error]");
+        assert_eq!(console_log_line(&[error]), "[TypeError: boom]\n");
+        set(error, "code", Value::from_i32(1));
+        assert_eq!(inspect(error), "[TypeError: boom] { code: 1 }");
+        assert_eq!(inspect(object(&[("e", empty)])), "{ e: [Error] }");
     }
 
     #[test]
