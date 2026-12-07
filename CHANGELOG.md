@@ -42,5 +42,11 @@
   and each loop iteration gets fresh captured `let` and `const` variables, and `for (let ...)` copies its header
   variables into every iteration, while a `var` stays one variable. A nested function can call itself by its own name.
   `dump-hir` marks captured slots and prints `cell`, `captures` and `fresh`.
+- Add objects: object literals with `__proto__`, reading, writing, updating and deleting properties by name and by
+  computed key, `in` and `Object.prototype`. The runtime keeps an object's properties in an insertion-ordered
+  dictionary with array-index keys first, follows the prototype chain, and gives functions properties too.
+  `console.log` prints objects like Node, also with `%s`, `%j`, `%o` and `%O`. Writing or deleting a property of
+  `undefined` or `null` and `in` on a primitive throw an uncaught TypeError. An object converts to a primitive as
+  `[object Object]`, and `Object.prototype` has no built-in methods yet.
 - CI checks pull requests on Linux only and checks pushes to `main` and manual runs on Linux and macOS. Each
   check times out after 30 minutes.
