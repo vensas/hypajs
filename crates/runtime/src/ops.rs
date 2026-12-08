@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use crate::convert::{to_number, to_string};
+use crate::convert::{to_int32, to_number, to_string, to_uint32};
 use crate::error::JsError;
 use crate::function::Function;
 use crate::object::{PropertyKey, array_index, object_prototype};
@@ -95,6 +95,47 @@ pub fn neg(value: Value) -> Value {
         _ => None,
     }
     .unwrap_or_else(|| Value::from_f64(-to_number(value)))
+}
+
+/// ECMAScript Number::exponentiate. It differs from IEEE `pow` where the result is NaN: a NaN exponent and a base
+/// of ±1 with an infinite exponent.
+pub fn exponentiate(base: Value, exponent: Value) -> Value {
+    let (base, exponent) = (to_number(base), to_number(exponent));
+    if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
+        return Value::from_f64(f64::NAN);
+    }
+    Value::from_f64(base.powf(exponent))
+}
+
+pub fn bit_and(left: Value, right: Value) -> Value {
+    Value::from_i32(to_int32(left) & to_int32(right))
+}
+
+pub fn bit_or(left: Value, right: Value) -> Value {
+    Value::from_i32(to_int32(left) | to_int32(right))
+}
+
+pub fn bit_xor(left: Value, right: Value) -> Value {
+    Value::from_i32(to_int32(left) ^ to_int32(right))
+}
+
+pub fn bit_not(value: Value) -> Value {
+    Value::from_i32(!to_int32(value))
+}
+
+/// The shifts use only the low five bits of the count.
+pub fn shift_left(left: Value, right: Value) -> Value {
+    Value::from_i32(to_int32(left).wrapping_shl(to_uint32(right)))
+}
+
+pub fn shift_right(left: Value, right: Value) -> Value {
+    Value::from_i32(to_int32(left).wrapping_shr(to_uint32(right)))
+}
+
+/// The result is unsigned, so it is a double when it does not fit an int32.
+pub fn shift_right_unsigned(left: Value, right: Value) -> Value {
+    let result = to_uint32(left).wrapping_shr(to_uint32(right));
+    i32::try_from(result).map_or_else(|_| Value::from_f64(f64::from(result)), Value::from_i32)
 }
 
 pub fn strict_equals(left: Value, right: Value) -> bool {
@@ -935,5 +976,50 @@ mod tests {
         assert_eq!(get_property(value, string("x")), Ok(int(2)));
         assert_eq!(delete_property(value, string("name")), Ok(false));
         assert_eq!(delete_property(value, string("x")), Ok(true));
+    }
+
+    #[test]
+    fn exponentiate_follows_number_exponentiate() {
+        assert_double(exponentiate(int(2), int(10)), 1024.0);
+        assert_double(exponentiate(int(-2), int(2)), 4.0);
+        assert_double(exponentiate(int(2), int(-1)), 0.5);
+        assert_double(exponentiate(double(NAN), int(0)), 1.0);
+        assert_nan(exponentiate(int(1), double(NAN)));
+        assert_nan(exponentiate(int(1), double(INFINITY)));
+        assert_nan(exponentiate(int(-1), double(-INFINITY)));
+        assert_double(exponentiate(double(-0.0), int(-1)), -INFINITY);
+        assert_double(exponentiate(string("3"), Value::TRUE), 3.0);
+        assert_nan(exponentiate(Value::UNDEFINED, int(1)));
+    }
+
+    #[test]
+    fn bitwise_operators_convert_with_to_int32() {
+        assert_int(bit_and(int(5), int(3)), 1);
+        assert_int(bit_or(int(5), int(3)), 7);
+        assert_int(bit_xor(int(5), int(3)), 6);
+        assert_int(bit_not(int(5)), -6);
+        assert_int(bit_or(double(4_294_967_297.5), int(0)), 1);
+        assert_int(bit_or(double(2_147_483_648.0), int(0)), i32::MIN);
+        assert_int(bit_or(double(-1.9), int(0)), -1);
+        assert_int(bit_or(double(NAN), int(0)), 0);
+        assert_int(bit_or(double(INFINITY), int(0)), 0);
+        assert_int(bit_or(double(1e21), int(0)), -559_939_584);
+        assert_int(bit_or(string("12"), Value::TRUE), 13);
+        assert_int(bit_not(Value::UNDEFINED), -1);
+        assert_int(bit_and(Value::NULL, int(-1)), 0);
+        assert_int(bit_or(heap_value(), int(0)), 0);
+    }
+
+    #[test]
+    fn shifts_use_the_low_five_bits_of_the_count() {
+        assert_int(shift_left(int(1), int(4)), 16);
+        assert_int(shift_left(int(1), int(31)), i32::MIN);
+        assert_int(shift_left(int(1), int(32)), 1);
+        assert_int(shift_left(int(1), int(-1)), i32::MIN);
+        assert_int(shift_right(int(-16), int(2)), -4);
+        assert_int(shift_right(int(-16), int(33)), -8);
+        assert_int(shift_right_unsigned(int(16), int(2)), 4);
+        assert_double(shift_right_unsigned(int(-1), int(0)), 4_294_967_295.0);
+        assert_int(shift_right_unsigned(int(-16), int(28)), 15);
     }
 }
