@@ -1245,6 +1245,12 @@ impl Lowerer<'_> {
             Expression::StaticMemberExpression(member) if self.is_object_prototype(member) => {
                 Expr::ObjectPrototype
             }
+            Expression::StaticMemberExpression(member) if self.is_function_prototype(member) => {
+                let Expression::Identifier(function) = member.object.without_parentheses() else {
+                    unreachable!("`is_function_prototype` matched the identifier `Function`");
+                };
+                self.undeclared(function)
+            }
             Expression::StaticMemberExpression(member) if !member.optional => Expr::Get {
                 object: Box::new(self.expression(&member.object)),
                 key: Box::new(property_name(&member.property.name)),
@@ -1296,6 +1302,18 @@ impl Lowerer<'_> {
             && member.property.name == "prototype"
             && member.object.without_parentheses().is_specific_id("Object")
             && matches!(self.find("Object"), Binding::Missing)
+    }
+
+    /// `Function.prototype` where the program declares no `Function` of its own. It runs no code from a string,
+    /// so it stays a construct that is not supported yet rather than a rejected one.
+    fn is_function_prototype(&self, member: &StaticMemberExpression<'_>) -> bool {
+        !member.optional
+            && member.property.name == "prototype"
+            && member
+                .object
+                .without_parentheses()
+                .is_specific_id("Function")
+            && matches!(self.find("Function"), Binding::Missing)
     }
 
     /// The entries of an object literal in source order. `__proto__: value` with a name or string key sets the
@@ -1693,6 +1711,14 @@ impl Lowerer<'_> {
                 "arguments" if self.function.is_some() => {
                     self.unsupported(identifier.span.start, "`arguments`")
                 }
+                // A value of the global `eval` or `Function` can reach a call that runs a string as code.
+                "eval" | "Function" => {
+                    self.error(
+                        identifier.span.start,
+                        format!("`{name}` is not supported: all code must be known at build time"),
+                    );
+                    Expr::Undefined
+                }
                 _ => match ErrorConstructor::from_name(name) {
                     Some(constructor) => Expr::ErrorConstructor(constructor),
                     None if NODE_GLOBALS.contains(&name) => self.undeclared(identifier),
@@ -1791,6 +1817,13 @@ impl Lowerer<'_> {
             };
         }
         if binary.operator == BinaryOperator::Instanceof {
+            if let Expression::Identifier(target) = binary.right.without_parentheses()
+                && target.name == "Function"
+                && matches!(self.find("Function"), Binding::Missing)
+            {
+                self.expression(&binary.left);
+                return self.undeclared(target);
+            }
             return Expr::InstanceOf {
                 value: Box::new(self.expression(&binary.left)),
                 target: Box::new(self.expression(&binary.right)),
@@ -3717,5 +3750,47 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["F", "o.m", "(intermediate value)", "5"]);
+    }
+
+    #[test]
+    fn every_use_of_the_global_eval_or_function_is_rejected_with_its_position() {
+        for (source, column, name) in [
+            ("var x;\n(0, eval)(x);", 5, "eval"),
+            ("var x;\nvar e = eval;", 9, "eval"),
+            ("var x;\ntypeof eval;", 8, "eval"),
+            ("var x;\nFunction(x);", 1, "Function"),
+            ("var x;\nvar F = Function;", 9, "Function"),
+            ("var x;\nconsole.log(Function);", 13, "Function"),
+        ] {
+            let (line, actual_column, message) = only_error(source);
+
+            assert_eq!((line, actual_column), (2, column), "{source}");
+            assert_eq!(
+                message,
+                format!("`{name}` is not supported: all code must be known at build time")
+            );
+        }
+    }
+
+    #[test]
+    fn instanceof_function_and_function_prototype_are_not_supported_yet() {
+        for source in ["var f;\nf instanceof Function;", "Function.prototype;"] {
+            assert_eq!(
+                only_error(source).2,
+                "`Function` is not supported yet: it is not declared in this file",
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_own_eval_or_function_and_properties_with_their_names_still_lower() {
+        for source in [
+            "function Function() {}\nFunction();",
+            "function f(eval) { return eval; }",
+            "var o = { eval: 1, Function: 2 };\no.eval; o.Function;",
+        ] {
+            assert!(lower(source).is_ok(), "{source}");
+        }
     }
 }
