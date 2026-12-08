@@ -1245,6 +1245,24 @@ impl Lowerer<'_> {
             Expression::StaticMemberExpression(member) if self.is_object_prototype(member) => {
                 Expr::ObjectPrototype
             }
+            Expression::StaticMemberExpression(member)
+                if member.property.name == "constructor"
+                    && self.function_prototype_object(&member.object).is_some() =>
+            {
+                let function = self
+                    .function_prototype_object(&member.object)
+                    .expect("matched above");
+                self.dynamic_code(function)
+            }
+            Expression::ComputedMemberExpression(member)
+                if self.function_prototype_object(&member.object).is_some() =>
+            {
+                let function = self
+                    .function_prototype_object(&member.object)
+                    .expect("matched above");
+                self.expression(&member.expression);
+                self.dynamic_code(function)
+            }
             Expression::StaticMemberExpression(member) if self.is_function_prototype(member) => {
                 let Expression::Identifier(function) = member.object.without_parentheses() else {
                     unreachable!("`is_function_prototype` matched the identifier `Function`");
@@ -1314,6 +1332,24 @@ impl Lowerer<'_> {
                 .without_parentheses()
                 .is_specific_id("Function")
             && matches!(self.find("Function"), Binding::Missing)
+    }
+
+    /// The identifier `Function` when `object` is `Function.prototype`, whose `constructor` is `Function`; a computed
+    /// key may name it.
+    fn function_prototype_object<'e>(
+        &self,
+        object: &'e Expression<'_>,
+    ) -> Option<&'e IdentifierReference<'e>> {
+        let Expression::StaticMemberExpression(member) = object.without_parentheses() else {
+            return None;
+        };
+        if !self.is_function_prototype(member) {
+            return None;
+        }
+        match member.object.without_parentheses() {
+            Expression::Identifier(identifier) => Some(identifier),
+            _ => None,
+        }
     }
 
     /// The entries of an object literal in source order. `__proto__: value` with a name or string key sets the
@@ -1428,6 +1464,22 @@ impl Lowerer<'_> {
 
     /// The object and the key of a property reference.
     fn member(&mut self, member: &MemberExpression<'_>) -> Option<(Expr, Expr)> {
+        if let Some(function) = self.function_prototype_object(member.object()) {
+            let constructor = match member {
+                MemberExpression::StaticMemberExpression(member) => {
+                    member.property.name == "constructor"
+                }
+                MemberExpression::ComputedMemberExpression(member) => {
+                    self.expression(&member.expression);
+                    true
+                }
+                MemberExpression::PrivateFieldExpression(_) => false,
+            };
+            if constructor {
+                self.dynamic_code(function);
+                return None;
+            }
+        }
         match member {
             MemberExpression::StaticMemberExpression(member) => Some((
                 self.expression(&member.object),
@@ -1712,13 +1764,7 @@ impl Lowerer<'_> {
                     self.unsupported(identifier.span.start, "`arguments`")
                 }
                 // A value of the global `eval` or `Function` can reach a call that runs a string as code.
-                "eval" | "Function" => {
-                    self.error(
-                        identifier.span.start,
-                        format!("`{name}` is not supported: all code must be known at build time"),
-                    );
-                    Expr::Undefined
-                }
+                "eval" | "Function" => self.dynamic_code(identifier),
                 _ => match ErrorConstructor::from_name(name) {
                     Some(constructor) => Expr::ErrorConstructor(constructor),
                     None if NODE_GLOBALS.contains(&name) => self.undeclared(identifier),
@@ -1734,6 +1780,17 @@ impl Lowerer<'_> {
             && !GLOBAL_CONSTANTS.contains(&name)
             && !NODE_GLOBALS.contains(&name)
             && ErrorConstructor::from_name(name).is_none()
+    }
+
+    fn dynamic_code(&mut self, identifier: &IdentifierReference<'_>) -> Expr {
+        self.error(
+            identifier.span.start,
+            format!(
+                "`{}` is not supported: all code must be known at build time",
+                identifier.name
+            ),
+        );
+        Expr::Undefined
     }
 
     fn undeclared(&mut self, identifier: &IdentifierReference<'_>) -> Expr {
@@ -2095,7 +2152,11 @@ impl Lowerer<'_> {
             Binding::Local(slot) => (slot, false),
             Binding::Shared(slot) | Binding::Captured { slot, .. } => (slot, true),
             Binding::Missing => {
-                self.undeclared(target);
+                if is_dynamic_code(name) {
+                    self.dynamic_code(target);
+                } else {
+                    self.undeclared(target);
+                }
                 return None;
             }
         };
@@ -2329,6 +2390,11 @@ fn bound_names<'a>(
 }
 
 /// Collects the names that `var` declarations in `statement` and the statements nested in it bind, in source order.
+/// The globals whose values run a string as code.
+fn is_dynamic_code(name: &str) -> bool {
+    matches!(name, "eval" | "Function")
+}
+
 fn var_names<'a>(statement: &'a Statement<'_>, names: &mut Vec<(&'a str, u32)>) {
     match statement {
         Statement::VariableDeclaration(declaration)
@@ -3761,6 +3827,12 @@ mod tests {
             ("var x;\nFunction(x);", 1, "Function"),
             ("var x;\nvar F = Function;", 9, "Function"),
             ("var x;\nconsole.log(Function);", 13, "Function"),
+            ("var x;\neval = x;", 1, "eval"),
+            ("var x;\neval++;", 1, "eval"),
+            ("var x;\nfor (eval in x) {}", 6, "eval"),
+            ("var x;\nFunction = x;", 1, "Function"),
+            ("var x;\nFunction.prototype.constructor(x);", 1, "Function"),
+            ("var x;\nFunction.prototype[x];", 1, "Function"),
         ] {
             let (line, actual_column, message) = only_error(source);
 
