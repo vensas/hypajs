@@ -122,3 +122,29 @@ switch (2) {
     var hoisted = "set";
 }
 console.log(hoisted);
+
+for (let round = 0; round < 2; round++) {
+  switch (round) {
+    case 0:
+      const fixed = "const";
+      console.log(fixed);
+      break;
+    case 1:
+      try {
+        console.log(fixed);
+      } catch (error) {
+        console.log("const tdz", error instanceof ReferenceError);
+      }
+  }
+}
+
+try {
+  switch (1) {
+    case early:
+      console.log("never");
+    default:
+      let early = 2;
+  }
+} catch (error) {
+  console.log("case test tdz", error instanceof ReferenceError);
+}

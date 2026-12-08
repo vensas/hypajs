@@ -989,7 +989,7 @@ impl Lowerer<'_> {
         );
     }
 
-    /// Lowers a loop over an iterator in a temporary, which `iterator` makes from the value. A `let` or `const`
+    /// Lowers a loop over an iterator in a temporary, which `iterator_of` makes from the value. A `let` or `const`
     /// target gets its own scope: `value` is evaluated in it, before the variable is initialized, and each iteration
     /// enters it afresh, so each has its own variable.
     fn for_each(

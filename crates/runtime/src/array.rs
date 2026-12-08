@@ -374,7 +374,8 @@ pub(crate) fn join(array: &'static Array) -> JsString {
 }
 
 /// The iterator of a `for`-`of` loop: over the elements of an array-like object, reading its `length` at every
-/// step as `Array.prototype.values` does, or over the code points of a string.
+/// step as `Array.prototype.values` does, or over the code points of a string. A `for`-`in` loop iterates an array
+/// of the keys it visits, skipping each key its object no longer has.
 #[derive(Debug)]
 #[repr(C)]
 pub struct ArrayIterator {

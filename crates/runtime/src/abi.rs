@@ -167,7 +167,8 @@ pub extern "C" fn hypajs_enumerate_keys(value: Value) -> Value {
     ArrayIterator::for_in(value).as_value()
 }
 
-/// Moves the iterator that `hypajs_iterate` made to its next element; returns whether there is one.
+/// Moves the iterator that `hypajs_iterate` or `hypajs_enumerate_keys` made to its next element; returns whether
+/// there is one.
 #[unsafe(no_mangle)]
 pub extern "C" fn hypajs_iterator_step(iterator: Value) -> bool {
     iterator_of(iterator).step()
