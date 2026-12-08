@@ -1,6 +1,8 @@
 slots
   $0 let a
   $1 let b
+  $2 const o
+  $3 temp
 body
   init $0:a 7
   init $1:b 2
@@ -9,3 +11,8 @@ body
   expr (console.log (lt (load $0:a) (load $1:b)) (le (load $0:a) (load $1:b)) (gt (load $0:a) (load $1:b)) (ge (load $0:a) (load $1:b)))
   expr (console.log (neg (load $0:a)) (to-number true) (not (load $0:a)) (typeof (load $0:a)) (void (load $0:a)))
   expr (console.log (add 1 (mul 2 3)) (mul (add 1 2) 3) (load $0:a) (load $1:b))
+  expr (console.log (exp (load $0:a) (load $1:b)) (bit-and (load $0:a) (load $1:b)) (bit-or (load $0:a) (load $1:b)) (bit-xor (load $0:a) (load $1:b)) (bit-not (load $0:a)) (shl (load $0:a) (load $1:b)) (shr (load $0:a) (load $1:b)) (ushr (load $0:a) (load $1:b)))
+  expr (nullish (load $0:a) (store $0:a (load $1:b)))
+  expr (store $0:a (ushr (load $0:a) 1))
+  init $2:o (object)
+  expr (sequence (store $3 (load $2:o)) (or (get (load $3) "x") (set (load $3) "x" (load $0:a))))

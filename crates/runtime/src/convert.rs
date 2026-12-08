@@ -64,6 +64,23 @@ pub fn to_number(value: Value) -> f64 {
     }
 }
 
+/// ECMAScript ToUint32: the number truncated and wrapped modulo 2^32; NaN and the infinities give 0.
+pub fn to_uint32(value: Value) -> u32 {
+    if let Kind::Int32(number) = value.kind() {
+        return number as u32;
+    }
+    let number = to_number(value);
+    if !number.is_finite() {
+        return 0;
+    }
+    number.trunc().rem_euclid(4_294_967_296.0) as u32
+}
+
+/// ECMAScript ToInt32: ToUint32 read as a signed two's complement number.
+pub fn to_int32(value: Value) -> i32 {
+    to_uint32(value) as i32
+}
+
 /// ECMAScript ToBoolean. Every object converts to `true`.
 pub fn to_boolean(value: Value) -> bool {
     match value.kind() {

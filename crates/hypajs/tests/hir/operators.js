@@ -4,3 +4,8 @@ console.log(a == b, a != b, a === b, a !== b);
 console.log(a < b, a <= b, a > b, a >= b);
 console.log(-a, +true, !a, typeof a, void a);
 console.log(1 + 2 * 3, (1 + 2) * 3, a, b);
+console.log(a ** b, a & b, a | b, a ^ b, ~a, a << b, a >> b, a >>> b);
+a ??= b;
+a >>>= 1;
+const o = {};
+o.x ||= a;

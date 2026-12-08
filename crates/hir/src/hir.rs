@@ -339,6 +339,7 @@ pub enum UnaryOp {
     Not,
     TypeOf,
     Void,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +349,13 @@ pub enum BinaryOp {
     Mul,
     Div,
     Rem,
+    Exp,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
     LooseEq,
     StrictEq,
     Lt,

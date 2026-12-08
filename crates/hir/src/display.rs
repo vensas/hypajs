@@ -395,6 +395,7 @@ fn unary_name(op: UnaryOp) -> &'static str {
         UnaryOp::Not => "not",
         UnaryOp::TypeOf => "typeof",
         UnaryOp::Void => "void",
+        UnaryOp::BitNot => "bit-not",
     }
 }
 
@@ -405,6 +406,13 @@ fn binary_name(op: BinaryOp) -> &'static str {
         BinaryOp::Mul => "mul",
         BinaryOp::Div => "div",
         BinaryOp::Rem => "rem",
+        BinaryOp::Exp => "exp",
+        BinaryOp::BitAnd => "bit-and",
+        BinaryOp::BitOr => "bit-or",
+        BinaryOp::BitXor => "bit-xor",
+        BinaryOp::Shl => "shl",
+        BinaryOp::Shr => "shr",
+        BinaryOp::UShr => "ushr",
         BinaryOp::LooseEq => "loose-eq",
         BinaryOp::StrictEq => "strict-eq",
         BinaryOp::Lt => "lt",
@@ -625,6 +633,38 @@ mod tests {
         assert_eq!(
             text,
             "slots\nbody\n  expr (sequence (cond true 1 2) (and 0 1) (or 0 1) (nullish 0 1))\n"
+        );
+    }
+
+    #[test]
+    fn exponent_bitwise_and_shift_operators_print_their_name() {
+        let binary = |op| Expr::Binary {
+            op,
+            left: Box::new(Expr::Number(1.0)),
+            right: Box::new(Expr::Number(2.0)),
+        };
+        let text = program(
+            vec![],
+            vec![Stmt::Expr(Expr::Sequence(vec![
+                binary(BinaryOp::Exp),
+                binary(BinaryOp::BitAnd),
+                binary(BinaryOp::BitOr),
+                binary(BinaryOp::BitXor),
+                binary(BinaryOp::Shl),
+                binary(BinaryOp::Shr),
+                binary(BinaryOp::UShr),
+                Expr::Unary {
+                    op: UnaryOp::BitNot,
+                    operand: Box::new(Expr::Number(1.0)),
+                },
+            ]))],
+        )
+        .to_string();
+
+        assert_eq!(
+            text,
+            "slots\nbody\n  expr (sequence (exp 1 2) (bit-and 1 2) (bit-or 1 2) (bit-xor 1 2) (shl 1 2) (shr 1 2) \
+             (ushr 1 2) (bit-not 1))\n"
         );
     }
 }

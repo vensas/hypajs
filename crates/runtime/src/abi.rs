@@ -206,6 +206,46 @@ pub extern "C" fn hypajs_neg(value: Value) -> Value {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn hypajs_exponentiate(left: Value, right: Value) -> Value {
+    ops::exponentiate(left, right)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_bit_and(left: Value, right: Value) -> Value {
+    ops::bit_and(left, right)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_bit_or(left: Value, right: Value) -> Value {
+    ops::bit_or(left, right)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_bit_xor(left: Value, right: Value) -> Value {
+    ops::bit_xor(left, right)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_shift_left(left: Value, right: Value) -> Value {
+    ops::shift_left(left, right)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_shift_right(left: Value, right: Value) -> Value {
+    ops::shift_right(left, right)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_shift_right_unsigned(left: Value, right: Value) -> Value {
+    ops::shift_right_unsigned(left, right)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_bit_not(value: Value) -> Value {
+    ops::bit_not(value)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn hypajs_loose_equals(left: Value, right: Value) -> bool {
     ops::loose_equals(left, right)
 }

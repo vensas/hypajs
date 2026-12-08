@@ -39,6 +39,14 @@ declare i64 @hypajs_mul(i64, i64)
 declare i64 @hypajs_div(i64, i64)
 declare i64 @hypajs_rem(i64, i64)
 declare i64 @hypajs_neg(i64)
+declare i64 @hypajs_exponentiate(i64, i64)
+declare i64 @hypajs_bit_and(i64, i64)
+declare i64 @hypajs_bit_or(i64, i64)
+declare i64 @hypajs_bit_xor(i64, i64)
+declare i64 @hypajs_shift_left(i64, i64)
+declare i64 @hypajs_shift_right(i64, i64)
+declare i64 @hypajs_shift_right_unsigned(i64, i64)
+declare i64 @hypajs_bit_not(i64)
 declare i64 @hypajs_to_number_value(i64)
 declare i64 @hypajs_to_string(i64)
 declare i64 @hypajs_typeof_value(i64)
@@ -1219,6 +1227,7 @@ impl<'a> Emitter<'a> {
                 self.boolean(&truthy, false)
             }
             UnaryOp::Void => constant(Value::UNDEFINED.to_bits()),
+            UnaryOp::BitNot => self.call_value("hypajs_bit_not", &[&operand]),
         })
     }
 
@@ -1230,6 +1239,13 @@ impl<'a> Emitter<'a> {
             BinaryOp::Mul => return self.call_value("hypajs_mul", &arguments),
             BinaryOp::Div => return self.call_value("hypajs_div", &arguments),
             BinaryOp::Rem => return self.call_value("hypajs_rem", &arguments),
+            BinaryOp::Exp => return self.call_value("hypajs_exponentiate", &arguments),
+            BinaryOp::BitAnd => return self.call_value("hypajs_bit_and", &arguments),
+            BinaryOp::BitOr => return self.call_value("hypajs_bit_or", &arguments),
+            BinaryOp::BitXor => return self.call_value("hypajs_bit_xor", &arguments),
+            BinaryOp::Shl => return self.call_value("hypajs_shift_left", &arguments),
+            BinaryOp::Shr => return self.call_value("hypajs_shift_right", &arguments),
+            BinaryOp::UShr => return self.call_value("hypajs_shift_right_unsigned", &arguments),
             BinaryOp::LooseEq => "hypajs_loose_equals",
             BinaryOp::StrictEq => "hypajs_strict_equals",
             BinaryOp::Lt => "hypajs_less_than",
