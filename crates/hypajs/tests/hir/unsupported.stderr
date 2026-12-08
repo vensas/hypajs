@@ -1,8 +1,6 @@
 unsupported.js:1:9: error: a BigInt literal is not supported yet
-unsupported.js:2:1: error: a `switch` statement is not supported yet
 unsupported.js:3:1: error: a generator function is not supported yet
 unsupported.js:4:30: error: a spread element is not supported yet
 unsupported.js:4:37: error: a call other than `console.log(...)` is not supported yet
 unsupported.js:4:54: error: `Math` is not supported yet: it is not declared in this file
-unsupported.js:5:1: error: a `for`-`in` loop is not supported yet
 unsupported.js:6:12: error: destructuring is not supported yet

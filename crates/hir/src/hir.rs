@@ -277,6 +277,9 @@ pub enum Expr {
         value: Box<Expr>,
         text: String,
     },
+    /// The iterator a `for`-`in` loop takes from the value: over its enumerable string keys and those of its
+    /// prototypes, skipping a key the value no longer has when the loop reaches it.
+    EnumerateKeys(Box<Expr>),
     /// Moves the iterator to its next element; the value is whether there is one.
     IteratorStep(Box<Expr>),
     /// The element the iterator moved to last.
