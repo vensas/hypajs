@@ -21,13 +21,29 @@ console.log(a);
 a **= 2;
 console.log(a);
 
-let captured = 5;
+let topLevel = 5;
 function bump() {
-  captured <<= 1;
-  captured ^= 1;
-  return captured;
+  topLevel <<= 1;
+  topLevel ^= 1;
+  return topLevel;
 }
-console.log(bump(), bump(), captured);
+console.log(bump(), bump(), topLevel);
+
+function frame() {
+  let local = 3;
+  local <<= 3;
+  local **= 2;
+  local >>>= 1;
+  let captured = 7;
+  const step = () => {
+    captured **= 2;
+    captured |= 2;
+    captured >>= 1;
+    return captured;
+  };
+  return [local, step(), step(), captured];
+}
+console.log(frame());
 
 const o = { n: 3, k: 1 };
 o.n **= 3;

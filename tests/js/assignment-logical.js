@@ -25,12 +25,28 @@ named ??= () => {};
 const arrow = (named &&= () => 1);
 console.log(named.name, arrow.name);
 
-let shared = undefined;
+let topLevel = undefined;
 function set() {
-  shared ??= "set";
-  return shared;
+  topLevel ??= "set";
+  return topLevel;
 }
-console.log(set(), shared);
+console.log(set(), topLevel);
+
+function frame() {
+  let local = null;
+  local ??= count(1);
+  local ||= count(2);
+  local &&= local + 1;
+  let captured = 0;
+  const step = () => {
+    captured ||= count("first");
+    captured &&= captured + "!";
+    captured ??= count("never");
+    return captured;
+  };
+  return [local, step(), step(), captured, calls];
+}
+console.log(frame());
 
 const o = { x: 0, y: "keep", z: undefined };
 o.x ||= count(10);
