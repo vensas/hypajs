@@ -53,6 +53,15 @@ fn new_function_is_rejected_with_its_position() {
 }
 
 #[test]
+fn a_unary_operator_before_an_exponent_is_rejected_with_its_position() {
+    assert_eq!(
+        stderr_of_failed_check("unary-exponent.js"),
+        "unary-exponent.js:2:13: error: A unary expression with the '-' operator cannot be used as the left \
+         operand of an exponentiation expression\n"
+    );
+}
+
+#[test]
 fn with_statement_is_rejected_with_its_position() {
     assert_eq!(
         stderr_of_failed_check("with.js"),

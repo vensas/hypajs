@@ -1569,10 +1569,7 @@ impl Lowerer<'_> {
             UnaryOperator::Typeof => UnaryOp::TypeOf,
             UnaryOperator::Void => UnaryOp::Void,
             UnaryOperator::Delete => return self.delete(unary),
-            UnaryOperator::BitwiseNot => {
-                let operator = format!("the `{}` operator", unary.operator.as_str());
-                return self.unsupported(unary.span.start, &operator);
-            }
+            UnaryOperator::BitwiseNot => UnaryOp::BitNot,
         };
         Expr::Unary {
             op,
@@ -1619,6 +1616,13 @@ impl Lowerer<'_> {
             BinaryOperator::Multiplication => (BinaryOp::Mul, false),
             BinaryOperator::Division => (BinaryOp::Div, false),
             BinaryOperator::Remainder => (BinaryOp::Rem, false),
+            BinaryOperator::Exponential => (BinaryOp::Exp, false),
+            BinaryOperator::BitwiseAnd => (BinaryOp::BitAnd, false),
+            BinaryOperator::BitwiseOR => (BinaryOp::BitOr, false),
+            BinaryOperator::BitwiseXOR => (BinaryOp::BitXor, false),
+            BinaryOperator::ShiftLeft => (BinaryOp::Shl, false),
+            BinaryOperator::ShiftRight => (BinaryOp::Shr, false),
+            BinaryOperator::ShiftRightZeroFill => (BinaryOp::UShr, false),
             BinaryOperator::Equality => (BinaryOp::LooseEq, false),
             BinaryOperator::Inequality => (BinaryOp::LooseEq, true),
             BinaryOperator::StrictEquality => (BinaryOp::StrictEq, false),
@@ -1655,9 +1659,21 @@ impl Lowerer<'_> {
             AssignmentOperator::Multiplication => Some(BinaryOp::Mul),
             AssignmentOperator::Division => Some(BinaryOp::Div),
             AssignmentOperator::Remainder => Some(BinaryOp::Rem),
-            _ => {
-                let operator = format!("the `{}` operator", assignment.operator.as_str());
-                return self.unsupported(assignment.span.start, &operator);
+            AssignmentOperator::Exponential => Some(BinaryOp::Exp),
+            AssignmentOperator::BitwiseAnd => Some(BinaryOp::BitAnd),
+            AssignmentOperator::BitwiseOR => Some(BinaryOp::BitOr),
+            AssignmentOperator::BitwiseXOR => Some(BinaryOp::BitXor),
+            AssignmentOperator::ShiftLeft => Some(BinaryOp::Shl),
+            AssignmentOperator::ShiftRight => Some(BinaryOp::Shr),
+            AssignmentOperator::ShiftRightZeroFill => Some(BinaryOp::UShr),
+            AssignmentOperator::LogicalAnd => {
+                return self.logical_assignment(assignment, LogicalOp::And);
+            }
+            AssignmentOperator::LogicalOr => {
+                return self.logical_assignment(assignment, LogicalOp::Or);
+            }
+            AssignmentOperator::LogicalNullish => {
+                return self.logical_assignment(assignment, LogicalOp::Nullish);
             }
         };
         if let Some(member) = assignment.left.as_member_expression() {
@@ -1685,6 +1701,51 @@ impl Lowerer<'_> {
             slot,
             value: Box::new(value),
             tdz,
+        }
+    }
+
+    /// `target op= value` is `target op (target = value)`: when the target's value decides, neither the value is
+    /// evaluated nor the target written. A property's object and key are evaluated once.
+    fn logical_assignment(&mut self, assignment: &AssignmentExpression<'_>, op: LogicalOp) -> Expr {
+        if let Some(member) = assignment.left.as_member_expression() {
+            let Some((object, key)) = self.member(member) else {
+                return Expr::Undefined;
+            };
+            let mut sequence = Vec::new();
+            let object = self.evaluate_once(object, &mut sequence);
+            let key = self.evaluate_once(key, &mut sequence);
+            sequence.push(Expr::Logical {
+                op,
+                left: Box::new(Expr::Get {
+                    object: Box::new(object.clone()),
+                    key: Box::new(key.clone()),
+                }),
+                right: Box::new(Expr::Set {
+                    object: Box::new(object),
+                    key: Box::new(key),
+                    value: Box::new(self.expression(&assignment.right)),
+                }),
+            });
+            return Expr::Sequence(sequence);
+        }
+        let AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left else {
+            return self.unsupported(
+                assignment.left.span().start,
+                assignment_target_name(&assignment.left),
+            );
+        };
+        let Some((slot, tdz)) = self.writable_slot(target) else {
+            self.expression(&assignment.right);
+            return Expr::Undefined;
+        };
+        Expr::Logical {
+            op,
+            left: Box::new(Expr::Load { slot, tdz }),
+            right: Box::new(Expr::Store {
+                slot,
+                value: Box::new(self.named_expression(&assignment.right, &target.name)),
+                tdz,
+            }),
         }
     }
 
@@ -2425,6 +2486,9 @@ mod tests {
         for (source, column) in [
             ("const c = 1;\nc = 2;", 1),
             ("const c = 1;\nc += 2;", 1),
+            ("const c = 1;\nc |= 2;", 1),
+            ("const c = 1;\nc ||= 2;", 1),
+            ("const c = 1;\nc ??= 2;", 1),
             ("const c = 1;\nc++;", 1),
             ("const c = 1;\n--c;", 3),
             ("c = 2;\nconst c = 1;", 1),
@@ -2484,14 +2548,6 @@ mod tests {
             ("var o; ({ ...o });", "a spread property"),
             ("var o; delete o;", "the `delete` operator on a variable"),
             ("async () => 1;", "an async function"),
-            ("2 ** 3;", "the `**` operator"),
-            ("1 | 2;", "the `|` operator"),
-            ("1 << 2;", "the `<<` operator"),
-            ("~1;", "the `~` operator"),
-            ("var x; x **= 2;", "the `**=` operator"),
-            ("var x; x ||= 2;", "the `||=` operator"),
-            ("var x; x &&= 2;", "the `&&=` operator"),
-            ("var x; x ??= 2;", "the `??=` operator"),
             ("console.error(1);", "a call other than `console.log(...)`"),
             ("console?.log(1);", "optional chaining"),
             ("console.log?.(1);", "optional chaining"),
