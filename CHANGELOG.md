@@ -86,3 +86,7 @@
   prototypes in Node's order, skips keys deleted before it reaches them and shadowed ones, visits the indices of a
   string and nothing for `undefined`, `null`, numbers and booleans. It takes `var`, `let`, `const` and assignment
   targets; an initializer in its head is a build error.
+- Reject every use of the global `eval` and `Function` at build time with the reason of `new Function`, such as
+  `(0, eval)(s)`, `var e = eval` and `Function(s)`, instead of reporting them as not supported yet.
+  `x instanceof Function` and `Function.prototype` stay not supported yet. A local `eval` or `Function` and properties
+  with these names still build.

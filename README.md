@@ -196,7 +196,11 @@ app.js:2:11: error: `eval` is not supported: all code must be known at build tim
 
 Line and column start at 1; a column counts characters. Syntax errors are reported first. A file without syntax
 errors is checked for direct `eval(...)` calls, `new Function(...)` and `with` statements, which hypajs does not
-compile. They are rejected by name, also where the program declares its own `eval` or `Function`.
+compile. They are rejected by name, also where the program declares its own `eval` or `Function`. Lowering, which
+`build` and `dump-hir` run, also rejects every other use of the global `eval` and `Function` with the same reason,
+such as `(0, eval)(s)`, `var e = eval`, `eval = 1`, `Function(s)` and `Function.prototype.constructor`.
+`x instanceof Function` and other uses of `Function.prototype` run no code from a string and are errors only until
+hypajs has `Function`.
 
 ## Show the HIR of a file
 
