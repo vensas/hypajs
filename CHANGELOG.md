@@ -31,7 +31,7 @@
 - Add control flow: `if`/`else`, `while`, `do`-`while`, `for`, `break` and `continue` with and without labels,
   labeled statements, block statements, the conditional operator and the short-circuiting `&&`, `||` and `??`, which
   return an operand. `let` and `const` are block scoped, a `let` in a loop body is fresh in every iteration, and `var`
-  is hoisted out of blocks and loops. `switch`, `for`-`in`, `for`-`of` and `&&=`, `||=`, `??=` stay compile errors.
+  is hoisted out of blocks and loops. `switch`, `for`-`in` and `for`-`of` stay compile errors.
 - Add functions: function declarations, which are hoisted, function expressions, arrow functions, `return` and calls,
   including recursion. Functions are heap objects; missing arguments are `undefined`, extra arguments are ignored,
   `typeof` gives `function` and calling a value that is not a function is an uncaught TypeError. A function can use
@@ -75,3 +75,8 @@
   skipped tests, fails when a listed test fails, lists unlisted passes, and rewrites the list with `--update`. Tests
   whose flags or features are out of scope are skipped. `tests/test262/harness/assert.js` replaces test262's until
   hypajs compiles it. CI runs it on Linux in its own job.
+- Add the exponent, bitwise and shift operators `**`, `&`, `|`, `^`, `~`, `<<`, `>>`, `>>>`, their compound
+  assignments and the logical assignments `&&=`, `||=`, `??=`. The bitwise and shift operators convert with ToInt32
+  and ToUint32, and `**` gives NaN for `1 ** NaN` and `(-1) ** Infinity` like Node. A logical assignment evaluates
+  its right side and writes the target only when the target's value does not decide the result; a property's object
+  and key are evaluated once. A logical assignment to a `const` is a build error, like every other assignment to one.
