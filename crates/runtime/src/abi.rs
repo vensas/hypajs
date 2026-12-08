@@ -161,7 +161,14 @@ pub unsafe extern "C" fn hypajs_iterate(value: Value, text: *const u8, length: u
     }
 }
 
-/// Moves the iterator that `hypajs_iterate` made to its next element; returns whether there is one.
+/// The iterator of a `for`-`in` loop over the keys of `value`.
+#[unsafe(no_mangle)]
+pub extern "C" fn hypajs_enumerate_keys(value: Value) -> Value {
+    ArrayIterator::for_in(value).as_value()
+}
+
+/// Moves the iterator that `hypajs_iterate` or `hypajs_enumerate_keys` made to its next element; returns whether
+/// there is one.
 #[unsafe(no_mangle)]
 pub extern "C" fn hypajs_iterator_step(iterator: Value) -> bool {
     iterator_of(iterator).step()

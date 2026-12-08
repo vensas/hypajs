@@ -4,6 +4,11 @@ slots
   $2 temp
   $3 let i
   $4 temp
+  $5 let s captured
+  $6 temp
+  $7 temp
+  $8 const k
+  $9 temp
 body
   init $0:n 0
   if (load $0:n)
@@ -28,3 +33,19 @@ body
     if (load $0:n)
       break #4
     expr (console.log (cond (load $0:n) "yes" "no") (and (load $0:n) 1) (or (load $0:n) 2) (nullish (load $0:n) 3))
+  block #5
+    cell $5:s
+    expr (store $6 (load $0:n))
+    if (strict-eq (load $6) 1)
+      expr (store $7 0)
+    else
+      expr (store $7 1)
+    if (le (load $7) 0)
+      init $5:s 1
+      break #5
+    if (le (load $7) 1)
+      expr (store $0:n (load-checked $5:s))
+  expr (store $9 (enumerate-keys (object ("n" (load $0:n)))))
+  loop #6 while (iterator-step (load $9))
+    init $8:k (iterator-value (load $9))
+    expr (store $0:n (load $8:k))

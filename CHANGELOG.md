@@ -31,7 +31,7 @@
 - Add control flow: `if`/`else`, `while`, `do`-`while`, `for`, `break` and `continue` with and without labels,
   labeled statements, block statements, the conditional operator and the short-circuiting `&&`, `||` and `??`, which
   return an operand. `let` and `const` are block scoped, a `let` in a loop body is fresh in every iteration, and `var`
-  is hoisted out of blocks and loops. `switch`, `for`-`in` and `for`-`of` stay compile errors.
+  is hoisted out of blocks and loops.
 - Add functions: function declarations, which are hoisted, function expressions, arrow functions, `return` and calls,
   including recursion. Functions are heap objects; missing arguments are `undefined`, extra arguments are ignored,
   `typeof` gives `function` and calling a value that is not a function is an uncaught TypeError. A function can use
@@ -80,3 +80,9 @@
   and ToUint32, and `**` gives NaN for `1 ** NaN` and `(-1) ** Infinity` like Node. A logical assignment evaluates
   its right side and writes the target only when the target's value does not decide the result; a property's object
   and key are evaluated once. A logical assignment to a `const` is a build error, like every other assignment to one.
+- Add `switch` and `for`-`in`. `switch` compares with strict equality, falls through, takes `default` in any position
+  and leaves with `break`; its cases share one block scope, and a `let` or `const` that a jump to a later case
+  skips throws a ReferenceError when used. `for`-`in` visits the enumerable string keys of an object and its
+  prototypes in Node's order, skips keys deleted before it reaches them and shadowed ones, visits the indices of a
+  string and nothing for `undefined`, `null`, numbers and booleans. It takes `var`, `let`, `const` and assignment
+  targets; an initializer in its head is a build error.

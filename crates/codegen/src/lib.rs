@@ -85,6 +85,7 @@ declare i64 @hypajs_sloppy_this(i64)
 declare i64 @hypajs_argument(ptr, i64, i64)
 declare i64 @hypajs_new_array(ptr, i64)
 declare i64 @hypajs_iterate(i64, ptr, i64)
+declare i64 @hypajs_enumerate_keys(i64)
 declare zeroext i1 @hypajs_iterator_step(i64)
 declare i64 @hypajs_iterator_value(i64)
 ";
@@ -807,6 +808,10 @@ impl<'a> Emitter<'a> {
                 ));
                 self.check(&register);
                 register
+            }
+            Expr::EnumerateKeys(value) => {
+                let value = self.expression(value)?;
+                self.call_value("hypajs_enumerate_keys", &[&value])
             }
             Expr::IteratorStep(iterator) => {
                 let iterator = self.expression(iterator)?;

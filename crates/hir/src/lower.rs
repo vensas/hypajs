@@ -1,15 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hypajs_parser::SourceError;
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
     AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator,
-    BindingIdentifier, BindingPattern, CallExpression, CatchClause, Expression, ForOfStatement,
-    ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, Function, FunctionBody,
-    IdentifierReference, LabelIdentifier, LogicalOperator, MemberExpression, NewExpression,
-    ObjectExpression, ObjectMethodKind, ObjectMethodProperty, ObjectPropertyKind, Program,
-    SimpleAssignmentTarget, Statement, StaticMemberExpression, TemplateLiteral, UnaryExpression,
-    UnaryOperator, UpdateExpression, UpdateOperator, VariableDeclaration, VariableDeclarationKind,
+    BindingIdentifier, BindingPattern, CallExpression, CatchClause, Expression, ForInStatement,
+    ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, Function,
+    FunctionBody, IdentifierReference, LabelIdentifier, LogicalOperator, MemberExpression,
+    NewExpression, ObjectExpression, ObjectMethodKind, ObjectMethodProperty, ObjectPropertyKind,
+    Program, SimpleAssignmentTarget, Statement, StaticMemberExpression, SwitchStatement,
+    TemplateLiteral, UnaryExpression, UnaryOperator, UpdateExpression, UpdateOperator,
+    VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 
@@ -172,6 +173,7 @@ pub(crate) fn lower_program(program: &Program<'_>) -> Result<hir::Program, Vec<S
         source: program.source_text,
         slots: Vec::new(),
         initialized: Vec::new(),
+        checked_tdz: HashSet::new(),
         scopes: vec![Scope::new()],
         targets: Vec::new(),
         next_target: 0,
@@ -203,6 +205,8 @@ struct Target {
     id: TargetId,
     labels: Vec<String>,
     is_loop: bool,
+    /// A `switch`, which an unlabeled `break` leaves but an unlabeled `continue` passes.
+    is_switch: bool,
 }
 
 /// The function being lowered.
@@ -249,6 +253,9 @@ struct Lowerer<'s> {
     source: &'s str,
     slots: Vec<Slot>,
     initialized: Vec<bool>,
+    /// The `let` and `const` slots of a `switch` body: a jump to a later case skips their `init` statements, so an
+    /// access the lowering can't prove to follow the `init` is checked when it runs.
+    checked_tdz: HashSet<SlotId>,
     /// The scopes of the function or program being lowered.
     scopes: Vec<Scope>,
     targets: Vec<Target>,
@@ -549,7 +556,9 @@ impl Lowerer<'_> {
             Statement::WhileStatement(_)
             | Statement::DoWhileStatement(_)
             | Statement::ForStatement(_)
+            | Statement::ForInStatement(_)
             | Statement::ForOfStatement(_) => self.loop_statement(statement, Vec::new(), body),
+            Statement::SwitchStatement(statement) => self.switch_statement(statement, body),
             Statement::LabeledStatement(_) => self.labeled(statement, body),
             Statement::BreakStatement(statement) => {
                 if let Some(target) =
@@ -651,6 +660,7 @@ impl Lowerer<'_> {
             id,
             labels,
             is_loop,
+            is_switch: false,
         });
         id
     }
@@ -674,6 +684,7 @@ impl Lowerer<'_> {
             Statement::WhileStatement(_)
             | Statement::DoWhileStatement(_)
             | Statement::ForStatement(_)
+            | Statement::ForInStatement(_)
             | Statement::ForOfStatement(_) => self.loop_statement(statement, labels, body),
             _ => {
                 let target = self.enter_target(labels, false);
@@ -708,7 +719,12 @@ impl Lowerer<'_> {
         offset: u32,
     ) -> Option<TargetId> {
         let Some(label) = label else {
-            let target = self.innermost_loop();
+            let target = self
+                .targets
+                .iter()
+                .rev()
+                .find(|target| target.is_loop || target.is_switch)
+                .map(|target| target.id);
             if target.is_none() {
                 self.error(offset, "Illegal break statement".to_owned());
             }
@@ -797,8 +813,122 @@ impl Lowerer<'_> {
             }
             Statement::ForStatement(statement) => self.for_statement(statement, labels, body),
             Statement::ForOfStatement(statement) => self.for_of_statement(statement, labels, body),
+            Statement::ForInStatement(statement) => self.for_in_statement(statement, labels, body),
             _ => unreachable!("only loops are lowered as loops"),
         }
+    }
+
+    /// `switch` lowers to a block that `break` leaves. The tests run in order until one is strictly equal to the
+    /// discriminant, which selects its case, or else the `default` case, or else none. Each case's statements run
+    /// when the selected case is that one or an earlier one, which is the fall-through.
+    fn switch_statement(&mut self, statement: &SwitchStatement<'_>, body: &mut Vec<Stmt>) {
+        let discriminant = self.expression(&statement.discriminant);
+        let declarations: Vec<&VariableDeclaration<'_>> = statement
+            .cases
+            .iter()
+            .flat_map(|case| &case.consequent)
+            .filter_map(|statement| match statement {
+                Statement::VariableDeclaration(declaration) => Some(&**declaration),
+                _ => None,
+            })
+            .collect();
+        let nested: Vec<&Statement<'_>> = statement
+            .cases
+            .iter()
+            .flat_map(|case| &case.consequent)
+            .collect();
+        self.enter_scope(&declarations, &nested);
+        let lexical: Vec<SlotId> = self
+            .scopes
+            .last()
+            .expect("the switch's scope was entered above")
+            .values()
+            .copied()
+            .collect();
+        self.checked_tdz.extend(&lexical);
+        let target = TargetId(self.next_target);
+        self.next_target += 1;
+        self.targets.push(Target {
+            id: target,
+            labels: Vec::new(),
+            is_loop: false,
+            is_switch: true,
+        });
+        let value = self.new_slot(SlotKind::Temp, None);
+        let selected = self.new_slot(SlotKind::Temp, None);
+        let load = |slot| Expr::Load {
+            slot,
+            tdz: Tdz::Never,
+        };
+        let select = |case: usize| {
+            vec![Stmt::Expr(Expr::Store {
+                slot: selected,
+                value: Box::new(Expr::Number(case as f64)),
+                tdz: Tdz::Never,
+            })]
+        };
+        let tests: Vec<(usize, Expr)> = statement
+            .cases
+            .iter()
+            .enumerate()
+            .filter_map(|(index, case)| case.test.as_ref().map(|test| (index, test)))
+            .map(|(index, test)| (index, self.expression(test)))
+            .collect();
+        let fallback = statement
+            .cases
+            .iter()
+            .position(|case| case.test.is_none())
+            .unwrap_or(statement.cases.len());
+        let selection =
+            tests
+                .into_iter()
+                .rev()
+                .fold(select(fallback), |alternate, (index, test)| {
+                    vec![Stmt::If {
+                        test: Expr::Binary {
+                            op: BinaryOp::StrictEq,
+                            left: Box::new(load(value)),
+                            right: Box::new(test),
+                        },
+                        consequent: select(index),
+                        alternate,
+                    }]
+                });
+        let mut inner = vec![Stmt::Expr(Expr::Store {
+            slot: value,
+            value: Box::new(discriminant),
+            tdz: Tdz::Never,
+        })];
+        inner.extend(selection);
+        for (index, case) in statement.cases.iter().enumerate() {
+            for slot in &lexical {
+                self.initialized[slot.index()] = false;
+            }
+            let consequent = self.statements(&case.consequent);
+            inner.push(Stmt::If {
+                test: Expr::Binary {
+                    op: BinaryOp::Le,
+                    left: Box::new(load(selected)),
+                    right: Box::new(Expr::Number(index as f64)),
+                },
+                consequent,
+                alternate: Vec::new(),
+            });
+        }
+        self.targets.pop();
+        let scope = self
+            .scopes
+            .pop()
+            .expect("the switch's scope was entered above");
+        // A cell is the only per-entry storage a slot has, so each entry into the switch starts its `let` and
+        // `const` variables uninitialized again, also when a jump skips their `init` statements.
+        for slot in &lexical {
+            self.slots[slot.index()].captured = true;
+        }
+        body.push(Stmt::Block {
+            target: Some(target),
+            body: self.with_cells(&scope, inner),
+        });
     }
 
     /// `for (target of value) body` lowers to a loop over an iterator in a temporary. A `let` or `const` target gets
@@ -814,18 +944,75 @@ impl Lowerer<'_> {
             self.unsupported(statement.span.start, "`for await`");
             return;
         }
-        let declaration = match &statement.left {
+        self.for_each(
+            &statement.left,
+            &statement.right,
+            &statement.body,
+            labels,
+            body,
+            |lowerer, value| {
+                let text = lowerer.iterable_text(&statement.right);
+                Expr::Iterate {
+                    value: Box::new(value),
+                    text,
+                }
+            },
+        );
+    }
+
+    /// `for (target in value) body` loops like `for`-`of`, over the keys `for`-`in` enumerates.
+    fn for_in_statement(
+        &mut self,
+        statement: &ForInStatement<'_>,
+        labels: Vec<String>,
+        body: &mut Vec<Stmt>,
+    ) {
+        if let ForStatementLeft::VariableDeclaration(declaration) = &statement.left
+            && declaration
+                .declarations
+                .iter()
+                .any(|declarator| declarator.init.is_some())
+        {
+            self.unsupported(
+                declaration.span.start,
+                "an initializer in a `for`-`in` head",
+            );
+            return;
+        }
+        self.for_each(
+            &statement.left,
+            &statement.right,
+            &statement.body,
+            labels,
+            body,
+            |_, value| Expr::EnumerateKeys(Box::new(value)),
+        );
+    }
+
+    /// Lowers a loop over an iterator in a temporary, which `iterator_of` makes from the value. A `let` or `const`
+    /// target gets its own scope: `value` is evaluated in it, before the variable is initialized, and each iteration
+    /// enters it afresh, so each has its own variable.
+    fn for_each(
+        &mut self,
+        left: &ForStatementLeft<'_>,
+        right: &Expression<'_>,
+        loop_body: &Statement<'_>,
+        labels: Vec<String>,
+        body: &mut Vec<Stmt>,
+        iterator_of: impl FnOnce(&mut Self, Expr) -> Expr,
+    ) {
+        let declaration = match left {
             ForStatementLeft::VariableDeclaration(declaration) => Some(&**declaration),
             _ => None,
         };
         let lexical =
             declaration.filter(|declaration| declaration.kind != VariableDeclarationKind::Var);
         if let Some(declaration) = lexical {
-            self.enter_scope(&[declaration], &[&statement.body]);
+            self.enter_scope(&[declaration], &[loop_body]);
         }
         let iterator = self.new_slot(SlotKind::Temp, None);
-        let value = self.expression(&statement.right);
-        let text = self.iterable_text(&statement.right);
+        let value = self.expression(right);
+        let value = iterator_of(self, value);
         let load_iterator = || {
             Box::new(Expr::Load {
                 slot: iterator,
@@ -834,19 +1021,16 @@ impl Lowerer<'_> {
         };
         let start = Stmt::Expr(Expr::Store {
             slot: iterator,
-            value: Box::new(Expr::Iterate {
-                value: Box::new(value),
-                text,
-            }),
+            value: Box::new(value),
             tdz: Tdz::Never,
         });
         let element = Expr::IteratorValue(load_iterator());
         let assign = match declaration {
             Some(declaration) => self.for_of_declaration(declaration, element),
-            None => self.for_of_target(&statement.left, element),
+            None => self.for_of_target(left, element),
         };
         let target = self.enter_target(labels, true);
-        let inner = self.substatement(&statement.body);
+        let inner = self.substatement(loop_body);
         self.targets.pop();
         let mut iteration: Vec<Stmt> = assign.into_iter().collect();
         iteration.extend(inner);
@@ -1550,6 +1734,8 @@ impl Lowerer<'_> {
             Tdz::Check
         } else if self.initialized[slot.index()] {
             Tdz::Never
+        } else if self.checked_tdz.contains(&slot) {
+            Tdz::Check
         } else {
             Tdz::Always
         }
@@ -2146,6 +2332,19 @@ fn var_names<'a>(statement: &'a Statement<'_>, names: &mut Vec<(&'a str, u32)>) 
             }
             var_names(&statement.body, names);
         }
+        Statement::ForInStatement(statement) => {
+            if let ForStatementLeft::VariableDeclaration(declaration) = &statement.left
+                && declaration.kind == VariableDeclarationKind::Var
+            {
+                names.extend(bound_names(declaration));
+            }
+            var_names(&statement.body, names);
+        }
+        Statement::SwitchStatement(statement) => {
+            for statement in statement.cases.iter().flat_map(|case| &case.consequent) {
+                var_names(statement, names);
+            }
+        }
         Statement::LabeledStatement(statement) => var_names(&statement.body, names),
         Statement::TryStatement(statement) => {
             let blocks = std::iter::once(&statement.block)
@@ -2519,8 +2718,10 @@ mod tests {
     #[test]
     fn unsupported_constructs_are_errors_that_name_them() {
         for (source, construct) in [
-            ("switch (1) {}", "a `switch` statement"),
-            ("var o; for (var k in o) {}", "a `for`-`in` loop"),
+            (
+                "var o; for (var k = 1 in o) {}",
+                "an initializer in a `for`-`in` head",
+            ),
             ("var o; for (var [v] of o) {}", "destructuring"),
             ("var o, v; for ([v] of o) {}", "destructuring"),
             (
@@ -2732,7 +2933,7 @@ mod tests {
 
     #[test]
     fn every_error_is_reported_in_source_order() {
-        let errors = errors("switch (1) {}\nconst c = 1;\nc = 1n;\n");
+        let errors = errors("class A {}\nconst c = 1;\nc = 1n;\n");
         let positions: Vec<(usize, usize)> = errors
             .iter()
             .map(|error| {

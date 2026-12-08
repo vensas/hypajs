@@ -319,6 +319,7 @@ impl Display for ExprText<'_> {
                 f.write_str(")")
             }
             Expr::Iterate { value, .. } => write!(f, "(iterate {})", program.expr(value)),
+            Expr::EnumerateKeys(value) => write!(f, "(enumerate-keys {})", program.expr(value)),
             Expr::IteratorStep(iterator) => write!(f, "(iterator-step {})", program.expr(iterator)),
             Expr::IteratorValue(iterator) => {
                 write!(f, "(iterator-value {})", program.expr(iterator))

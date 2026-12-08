@@ -114,6 +114,27 @@ impl ObjectHeader {
         }
     }
 
+    /// The keys `for`-`in` visits: the own enumerable keys in [`ObjectHeader::own_properties`] order, then those of
+    /// each prototype in turn, without a key that an object earlier in the chain has, enumerable or not.
+    pub fn for_in_keys(&'static self) -> Vec<PropertyKey> {
+        let mut keys = Vec::new();
+        let mut chain: Vec<&'static ObjectHeader> = Vec::new();
+        let mut current = Some(self);
+        while let Some(object) = current {
+            for (key, _) in object.own_properties() {
+                let shadowed = chain
+                    .iter()
+                    .any(|earlier| earlier.own_property(key).is_some());
+                if !shadowed {
+                    keys.push(key);
+                }
+            }
+            chain.push(object);
+            current = object.prototype();
+        }
+        keys
+    }
+
     /// The own enumerable properties whose keys are no array indices, in the order they were added.
     pub fn own_named_properties(&'static self) -> Vec<(PropertyKey, Value)> {
         self.data().properties.borrow().named()

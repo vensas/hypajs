@@ -85,7 +85,7 @@ On macOS, the first start of each new binary can wait for a security assessment,
 slower. Adding the terminal under System Settings, Privacy & Security, Developer Tools turns the assessment off for
 programs it starts.
 
-test262's `harness/assert.js` needs `switch`, `String` and `JSON`, which hypajs can't compile yet, so
+test262's `harness/assert.js` needs `String` and `JSON`, which hypajs can't compile yet, so
 `tests/test262/harness/assert.js` replaces it with the same checks. A harness file in that directory always wins
 over test262's.
 
@@ -233,7 +233,15 @@ its `init` runs each time the block is entered, so each loop iteration has a fre
 
 `(array 1 hole 2)` makes an array from a literal, with `hole` for each elision. `(call-method o k args...)` reads
 the property `k` of `o` and calls it with `o` as `this`. A `for`-`of` loop stores `(iterate value)` in a `temp` slot
-and prints as a loop `while (iterator-step $n)` whose body first stores `(iterator-value $n)` in its variable.
+and prints as a loop `while (iterator-step $n)` whose body first stores `(iterator-value $n)` in its variable. A
+`for`-`in` loop prints the same way with `(enumerate-keys value)`, which lists the keys the loop visits.
+
+A `switch` prints as a labeled `block #n` that `break #n` leaves. It stores the discriminant in a `temp` slot, then an
+`if` chain of `(strict-eq ...)` tests stores the index of the selected case in a second `temp`: the first case whose
+test matches, else the `default` case, else one past the last case. Each case follows as `if (le $selected i)` with
+its statements, so the selected case and every later one run until a `break`. The `let` and `const` of a `switch` are
+`captured` slots with a `cell` at its start, so each entry starts them uninitialized, and a read that may follow a
+jump over their `init` prints as `load-checked`.
 
 `(object ("a" 1) (__proto__ p))` makes an object from a literal, with one entry per property in source order;
 `(named k f)` is an entry whose anonymous function is named after its computed key when the object is made.
@@ -267,26 +275,28 @@ variable for the whole function or program.
 The HIR covers number, boolean, string, `null` and `undefined` literals, template literals without a tag, `var`, `let`
 and `const` with block scoping, `if`/`else`, `while`, `do`-`while`, `for`, `break` and `continue` with and without
 labels, labeled statements, block statements, the conditional operator, `&&`, `||`, `??`, `=`, `+=`, `-=`, `*=`, `/=`,
-`%=`, `++`, `--`, the unary operators `-`, `+`, `!`, `typeof` and `void`, the operators `+ - * / %`,
-`== != === !== < <= > >=`, `in`, `instanceof`, the comma operator, object literals with `key: value`, shorthand,
-string, number and computed keys, methods and `__proto__: value`, reading, assigning, updating and deleting properties
-with `.name` and `[key]`, `Object.prototype`, array literals with holes, `for`-`of` with a declaration, a variable or a
-property as its target, function declarations, function expressions, arrow functions, `return`, `this`, calls to
-functions, method calls, `new`, calls to `console.log`, `throw`, `try`/`catch`/`finally` and the four error
-constructors. A call with fewer arguments than parameters passes `undefined` for the rest; extra arguments are
-evaluated and ignored. A function can use the variables of every enclosing function and block, and of the program's
-top level. Function declarations inside a block, `arguments`, `new.target`, `super`, default and rest parameters,
-generators and async functions are errors, and so are getters, setters, spread and a second `__proto__: value` in
-object literals, spread in array literals and calls, destructuring, `for await`, calls of `console` methods other than
-`log`, `delete` of a variable, any other use of `Object`, destructuring in `catch`, a `var` with the name of its
-`catch` parameter and assigning to an undeclared variable. Reading an undeclared variable throws a ReferenceError when
-it runs, and `typeof` of one is `"undefined"`; reading a global of Node that hypajs does not have yet, such as `Math`,
-`parseInt` or `require`, is an error at build time. An anonymous function, arrow or method under a computed key takes
-the key as its name. A string's `length` and indices count UTF-16 code units, and a function's `length` and `name`
-are its parameter count and name; every other property of a string, number or boolean comes from `Object.prototype`.
-Assigning to a `const`, declaring a `let` or `const` name twice in one scope or also with `var`, and declaring `undefined`, `NaN` or `Infinity` with `var` or at the top level are errors. An
-assignment to a `const` is an error even where it never runs, such as in an `if` branch that is not taken, while Node
-throws a TypeError only when it runs. Every other construct is an error that names it.
+`%=`, `**=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `>>>=`, `&&=`, `||=`, `??=`, `++`, `--`, the unary operators `-`, `+`, `!`,
+`~`, `typeof` and `void`, the operators `+ - * / % **`, `& | ^ << >> >>>`, `== != === !== < <= > >=`, `in`,
+`instanceof`, the comma operator, object literals with `key: value`, shorthand, string, number and computed keys,
+methods and `__proto__: value`, reading, assigning, updating and deleting properties with `.name` and `[key]`,
+`Object.prototype`, array literals with holes, `for`-`of` and `for`-`in` with a declaration, a variable or a property as
+their target, `switch` with `default` in any position, function declarations, function expressions, arrow functions,
+`return`, `this`, calls to functions, method calls, `new`, calls to `console.log`, `throw`, `try`/`catch`/`finally` and
+the four error constructors. A call with fewer arguments than parameters passes `undefined` for the rest; extra
+arguments are evaluated and ignored. A function can use the variables of every enclosing function and block, and of the
+program's top level. Function declarations inside a block, `arguments`, `new.target`, `super`, default and rest
+parameters, generators and async functions are errors, and so are getters, setters, spread and a second
+`__proto__: value` in object literals, spread in array literals and calls, destructuring, `for await`, an initializer in
+a `for`-`in` head, calls of `console` methods other than `log`, `delete` of a variable, any other use of `Object`,
+destructuring in `catch`, a `var` with the name of its `catch` parameter and assigning to an undeclared variable.
+Reading an undeclared variable throws a ReferenceError when it runs, and `typeof` of one is `"undefined"`; reading a
+global of Node that hypajs does not have yet, such as `Math`, `parseInt` or `require`, is an error at build time. An
+anonymous function, arrow or method under a computed key takes the key as its name. A string's `length` and indices
+count UTF-16 code units, and a function's `length` and `name` are its parameter count and name; every other property of
+a string, number or boolean comes from `Object.prototype`. Assigning to a `const`, declaring a `let` or `const` name
+twice in one scope or also with `var`, and declaring `undefined`, `NaN` or `Infinity` with `var` or at the top level are
+errors. An assignment to a `const` is an error even where it never runs, such as in an `if` branch that is not taken,
+while Node throws a TypeError only when it runs. Every other construct is an error that names it.
 
 ## Layout
 

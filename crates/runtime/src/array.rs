@@ -374,7 +374,8 @@ pub(crate) fn join(array: &'static Array) -> JsString {
 }
 
 /// The iterator of a `for`-`of` loop: over the elements of an array-like object, reading its `length` at every
-/// step as `Array.prototype.values` does, or over the code points of a string.
+/// step as `Array.prototype.values` does, or over the code points of a string. A `for`-`in` loop iterates an array
+/// of the keys it visits, skipping each key its object no longer has.
 #[derive(Debug)]
 #[repr(C)]
 pub struct ArrayIterator {
@@ -383,6 +384,8 @@ pub struct ArrayIterator {
     target: Value,
     next: Cell<f64>,
     current: Cell<Value>,
+    /// For `for`-`in`, the object whose keys `target` lists: a key it no longer has is skipped.
+    keys_of: Option<&'static ObjectHeader>,
 }
 
 impl ArrayIterator {
@@ -405,15 +408,43 @@ impl ArrayIterator {
             }
             _ => false,
         };
-        iterable.then(|| {
-            &*Box::leak(Box::new(ArrayIterator {
-                header: ObjectHeader::new(ObjectKind::Iterator),
-                data: ObjectData::new(None),
-                target: value,
-                next: Cell::new(0.0),
-                current: Cell::new(Value::UNDEFINED),
-            }))
-        })
+        iterable.then(|| ArrayIterator::leak(value, None))
+    }
+
+    /// The iterator of a `for`-`in` loop over the keys of `value` as strings. A string has its indices as keys;
+    /// `undefined`, `null`, numbers and booleans have none.
+    pub fn for_in(value: Value) -> &'static ArrayIterator {
+        let (keys, keys_of): (Vec<Value>, _) = match value.kind() {
+            Kind::String(string) => (
+                (0..string.len())
+                    .map(|index| Value::from_string(JsString::new(&index.to_string())))
+                    .collect(),
+                None,
+            ),
+            _ => match value.as_object() {
+                Some(object) => (
+                    object
+                        .for_in_keys()
+                        .into_iter()
+                        .map(|key| Value::from_string(key.string()))
+                        .collect(),
+                    Some(object),
+                ),
+                None => (Vec::new(), None),
+            },
+        };
+        ArrayIterator::leak(Array::from_values(&keys).as_value(), keys_of)
+    }
+
+    fn leak(target: Value, keys_of: Option<&'static ObjectHeader>) -> &'static ArrayIterator {
+        Box::leak(Box::new(ArrayIterator {
+            header: ObjectHeader::new(ObjectKind::Iterator),
+            data: ObjectData::new(None),
+            target,
+            next: Cell::new(0.0),
+            current: Cell::new(Value::UNDEFINED),
+            keys_of,
+        }))
     }
 
     pub fn as_value(&'static self) -> Value {
@@ -426,6 +457,20 @@ impl ArrayIterator {
 
     /// Moves to the next element and returns whether there is one; [`ArrayIterator::value`] reads it.
     pub fn step(&self) -> bool {
+        loop {
+            if !self.step_target() {
+                return false;
+            }
+            let present = self
+                .keys_of
+                .is_none_or(|object| object.has(PropertyKey::from_value(self.current.get())));
+            if present {
+                return true;
+            }
+        }
+    }
+
+    fn step_target(&self) -> bool {
         let index = self.next.get();
         let value = match self.target.kind() {
             Kind::String(string) => {
@@ -733,5 +778,58 @@ mod tests {
         assert!(ArrayIterator::new(int(1)).is_none());
         assert!(ArrayIterator::new(Value::UNDEFINED).is_none());
         assert!(ArrayIterator::new(inheriting.as_value()).is_some());
+    }
+
+    fn for_in_keys_of(value: Value) -> Vec<String> {
+        let iterator = ArrayIterator::for_in(value);
+        let mut keys = Vec::new();
+        while iterator.step() {
+            let Kind::String(key) = iterator.value().kind() else {
+                panic!("for-in keys are strings");
+            };
+            keys.push(key.to_string_lossy());
+        }
+        keys
+    }
+
+    #[test]
+    fn for_in_visits_own_then_inherited_keys_without_shadowed_ones() {
+        let prototype = Object::new().header();
+        prototype.define(key("inherited"), int(1));
+        prototype.define(key("shadowed"), int(2));
+        let object = Object::with_prototype(Some(prototype)).header();
+        object.define(key("b"), int(3));
+        object.define(key("shadowed"), int(4));
+        object.define(key("1"), int(5));
+
+        assert_eq!(
+            for_in_keys_of(object.as_value()),
+            ["1", "b", "shadowed", "inherited"]
+        );
+    }
+
+    #[test]
+    fn for_in_skips_a_key_deleted_before_it_is_reached() {
+        let object = Object::new().header();
+        object.define(key("a"), int(1));
+        object.define(key("b"), int(2));
+        let iterator = ArrayIterator::for_in(object.as_value());
+
+        assert!(iterator.step());
+        object.delete(key("b"));
+        object.define(key("c"), int(3));
+        assert!(!iterator.step());
+    }
+
+    #[test]
+    fn for_in_over_a_string_visits_its_indices_and_over_other_primitives_nothing() {
+        let array = Array::from_values(&[int(1), Value::HOLE, int(3)]);
+
+        assert_eq!(for_in_keys_of(string("ab")), ["0", "1"]);
+        assert_eq!(for_in_keys_of(array.as_value()), ["0", "2"]);
+        assert!(for_in_keys_of(Value::UNDEFINED).is_empty());
+        assert!(for_in_keys_of(Value::NULL).is_empty());
+        assert!(for_in_keys_of(int(5)).is_empty());
+        assert!(for_in_keys_of(Value::TRUE).is_empty());
     }
 }
