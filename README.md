@@ -85,7 +85,7 @@ On macOS, the first start of each new binary can wait for a security assessment,
 slower. Adding the terminal under System Settings, Privacy & Security, Developer Tools turns the assessment off for
 programs it starts.
 
-test262's `harness/assert.js` needs `switch`, `String` and `JSON`, which hypajs can't compile yet, so
+test262's `harness/assert.js` needs `String` and `JSON`, which hypajs can't compile yet, so
 `tests/test262/harness/assert.js` replaces it with the same checks. A harness file in that directory always wins
 over test262's.
 
