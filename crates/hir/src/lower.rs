@@ -1764,7 +1764,7 @@ impl Lowerer<'_> {
                     self.unsupported(identifier.span.start, "`arguments`")
                 }
                 // A value of the global `eval` or `Function` can reach a call that runs a string as code.
-                "eval" | "Function" => self.dynamic_code(identifier),
+                name if is_dynamic_code(name) => self.dynamic_code(identifier),
                 _ => match ErrorConstructor::from_name(name) {
                     Some(constructor) => Expr::ErrorConstructor(constructor),
                     None if NODE_GLOBALS.contains(&name) => self.undeclared(identifier),
@@ -2389,12 +2389,12 @@ fn bound_names<'a>(
         })
 }
 
-/// Collects the names that `var` declarations in `statement` and the statements nested in it bind, in source order.
 /// The globals whose values run a string as code.
 fn is_dynamic_code(name: &str) -> bool {
     matches!(name, "eval" | "Function")
 }
 
+/// Collects the names that `var` declarations in `statement` and the statements nested in it bind, in source order.
 fn var_names<'a>(statement: &'a Statement<'_>, names: &mut Vec<(&'a str, u32)>) {
     match statement {
         Statement::VariableDeclaration(declaration)
